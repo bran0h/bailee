@@ -33,6 +33,7 @@ struct Assets;
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
+    pub relays: Arc<crate::relay::Relays>,
     pub smtp_addr: String,
 }
 
@@ -49,6 +50,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/{id}/attachments/{index}", get(attachment))
         .route("/api/messages/{id}/cid/{cid}", get(by_cid))
         .route("/api/messages/{id}/links", get(links))
+        .route("/api/messages/{id}/release", post(release))
+        .route("/api/relays", get(relays))
         .route("/api/messages/{id}/codes", get(codes))
         .route("/api/events", get(events))
         .merge(crate::mailhog::router())
@@ -71,6 +74,7 @@ async fn info(State(s): State<AppState>) -> Json<serde_json::Value> {
         "messages": s.store.count(),
         "max_messages": s.store.max(),
         "persistent": s.store.persistent(),
+        "relays": s.relays.list(),
     }))
 }
 
@@ -179,6 +183,28 @@ async fn codes(State(s): State<AppState>, Path(id): Path<String>, Query(q): Quer
     let found = extract::matches(text.as_deref().unwrap_or_default(), q.pattern.as_deref())
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("invalid pattern: {e}") }))))?;
     Ok(Json(json!({ "first": found.first().map(|m| &m.whole), "matches": found })))
+}
+
+async fn relays(State(s): State<AppState>) -> Json<Vec<crate::relay::RelayInfo>> {
+    Json(s.relays.list())
+}
+
+#[derive(Deserialize)]
+struct ReleaseReq {
+    relay: String,
+    #[serde(default)]
+    to: Vec<String>,
+}
+
+async fn release(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<ReleaseReq>) -> ApiResult<Json<serde_json::Value>> {
+    use crate::relay::ReleaseError;
+    let (summary, raw) = s.store.get(&id).ok_or_else(not_found)?;
+    let cfg = s.relays.get(&r.relay).ok_or((StatusCode::BAD_REQUEST, Json(json!({ "error": ReleaseError::UnknownRelay.to_string() }))))?;
+    match crate::relay::release(cfg, &summary.envelope_from, &summary.envelope_to, &r.to, &raw).await {
+        Ok(to) => Ok(Json(json!({ "ok": true, "relay": r.relay, "to": to }))),
+        Err(e @ ReleaseError::Send(_)) => Err((StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() })))),
+        Err(e) => Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() })))),
+    }
 }
 
 #[derive(Deserialize)]

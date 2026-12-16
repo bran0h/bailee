@@ -8,8 +8,8 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
+    response::Response,
+    routing::{get, post},
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/messages/{id}", get(v1_get).delete(v1_delete))
         .route("/api/v1/messages/{id}/download", get(v1_download))
         .route("/api/v1/messages/{id}/mime/part/{index}/download", get(v1_part))
+        .route("/api/v1/messages/{id}/release", post(v1_release))
+        .route("/api/v2/outgoing-smtp", get(outgoing_smtp))
         .route("/api/v2/messages", get(v2_list))
         .route("/api/v2/search", get(v2_search))
         .route("/api/v2/jim", get(|| async { StatusCode::NOT_FOUND }))
@@ -302,6 +304,30 @@ async fn v1_part(State(s): State<AppState>, Path((id, index)): Path<(String, usi
     let b = boundary(&parse_headers(head)).ok_or(StatusCode::NOT_FOUND)?;
     let part = *split_parts(body, &b).get(index).ok_or(StatusCode::NOT_FOUND)?;
     Ok(attachment(part.to_vec(), "application/octet-stream", &format!("{id}-part-{index}")))
+}
+
+async fn outgoing_smtp(State(s): State<AppState>) -> Json<serde_json::Value> {
+    Json(s.relays.mailhog_listing())
+}
+
+#[derive(Deserialize)]
+struct V1Release {
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(flatten)]
+    adhoc: crate::relay::RelayConfig,
+}
+
+async fn v1_release(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<V1Release>) -> Result<StatusCode, (StatusCode, String)> {
+    let (sum, raw) = s.store.get(&id).ok_or((StatusCode::NOT_FOUND, "not found".into()))?;
+    let cfg = match s.relays.get(&r.name) {
+        Some(c) => crate::relay::RelayConfig { email: r.adhoc.email.clone().or_else(|| c.email.clone()), ..c.clone() },
+        None => s.relays.adhoc(r.adhoc).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+    };
+    crate::relay::release(&cfg, &sum.envelope_from, &sum.envelope_to, &[], &raw)
+        .await
+        .map(|_| StatusCode::OK)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[cfg(test)]

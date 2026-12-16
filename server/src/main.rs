@@ -2,6 +2,7 @@ mod extract;
 mod http;
 mod mail;
 mod mailhog;
+mod relay;
 mod metrics;
 mod smtp;
 mod store;
@@ -37,6 +38,20 @@ struct Args {
     #[arg(long, env = "BAILEE_STORAGE")]
     storage: Option<PathBuf>,
 
+    /// JSON file with named upstream SMTP servers to release messages to
+    /// (bailee or MailHog `outgoing-smtp` format)
+    #[arg(long, env = "BAILEE_RELAY_CONFIG")]
+    relay_config: Option<PathBuf>,
+
+    /// Upstream SMTP server as NAME=URL, e.g. gmail=smtp://user:pass@smtp.gmail.com:587?tls=required
+    /// (smtp:// = plain, ?tls=required = STARTTLS, smtps:// = implicit TLS)
+    #[arg(long = "relay", env = "BAILEE_RELAY", value_delimiter = ',')]
+    relays: Vec<String>,
+
+    /// Allow the MailHog release API to send to any server, not only configured relays
+    #[arg(long, env = "BAILEE_RELAY_ALLOW_ANY")]
+    relay_allow_any: bool,
+
     /// Hostname announced in the SMTP greeting
     #[arg(long, env = "BAILEE_HOSTNAME", default_value = "bailee")]
     hostname: String,
@@ -51,6 +66,11 @@ async fn main() -> std::io::Result<()> {
 
     let args = Args::parse();
     let store = Arc::new(store::Store::new(args.max_messages, args.storage.clone())?);
+
+    let relays = Arc::new(relay::Relays::load(args.relay_config.as_deref(), &args.relays, args.relay_allow_any)?);
+    for r in relays.list() {
+        info!("relay {} → {}", r.name, r.host);
+    }
 
     let smtp_listener = TcpListener::bind(&args.smtp).await?;
     let http_listener = TcpListener::bind(&args.http).await?;
@@ -68,6 +88,7 @@ async fn main() -> std::io::Result<()> {
 
     let app = http::router(http::AppState {
         store,
+        relays,
         smtp_addr: args.smtp,
     });
     axum::serve(http_listener, app)
