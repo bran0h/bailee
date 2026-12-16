@@ -1,0 +1,19 @@
+bailee is running.
+
+SMTP for your apps:  {{ include "bailee.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.smtpPort }}
+{{- if .Values.smtpTls.smtps }}
+SMTPS (implicit TLS): {{ include "bailee.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.smtpTls.smtpsPort }}
+{{- end }}
+
+{{- if .Values.ingress.enabled }}
+Web UI: {{ include "bailee.publicUrl" . }}
+{{- else }}
+Web UI:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "bailee.fullname" . }} 8025:{{ .Values.service.httpPort }}
+  open http://localhost:8025
+{{- end }}
+{{- if not .Values.persistence.enabled }}
+
+Messages are kept in memory and are lost when the pod restarts
+(set persistence.enabled=true to keep them).
+{{- end }}

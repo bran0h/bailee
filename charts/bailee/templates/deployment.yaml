@@ -1,0 +1,168 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bailee.fullname" . }}
+  labels:
+    {{- include "bailee.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    # Never run two pods against the same storage.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "bailee.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "bailee.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: bailee
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: BAILEE_SMTP
+              value: "0.0.0.0:1025"
+            - name: BAILEE_HTTP
+              value: "0.0.0.0:8025"
+            - name: BAILEE_MAX_MESSAGES
+              value: {{ .Values.maxMessages | quote }}
+            - name: BAILEE_MAX_SIZE_MB
+              value: {{ .Values.maxSizeMb | quote }}
+            {{- with .Values.maxAge }}
+            - name: BAILEE_MAX_AGE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.persistence.enabled }}
+            - name: BAILEE_STORAGE
+              value: /data
+            {{- end }}
+            {{- if .Values.uiAuth.enabled }}
+            - name: BAILEE_UI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.uiAuth.existingSecret | default (include "bailee.secretName" .) }}
+                  key: ui-auth
+            {{- end }}
+            {{- if or .Values.relays .Values.relaysExistingSecret }}
+            - name: BAILEE_RELAY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.relaysExistingSecret | default (include "bailee.secretName" .) }}
+                  key: relays
+            {{- end }}
+            {{- with .Values.webhooks }}
+            - name: BAILEE_WEBHOOK
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.webhookSecret }}
+            - name: BAILEE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bailee.secretName" . }}
+                  key: webhook-secret
+            {{- end }}
+            {{- with (include "bailee.publicUrl" .) }}
+            - name: BAILEE_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.smtpTls.starttls }}
+            - name: BAILEE_SMTP_TLS
+              value: "true"
+            {{- end }}
+            {{- if .Values.smtpTls.require }}
+            - name: BAILEE_SMTP_REQUIRE_TLS
+              value: "true"
+            {{- end }}
+            {{- if .Values.smtpTls.smtps }}
+            - name: BAILEE_SMTPS
+              value: "0.0.0.0:1465"
+            {{- end }}
+            {{- if .Values.smtpTls.certSecret }}
+            - name: BAILEE_TLS_CERT
+              value: /tls/tls.crt
+            - name: BAILEE_TLS_KEY
+              value: /tls/tls.key
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: smtp
+              containerPort: 1025
+              protocol: TCP
+            - name: http
+              containerPort: 8025
+              protocol: TCP
+            {{- if .Values.smtpTls.smtps }}
+            - name: smtps
+              containerPort: 1465
+              protocol: TCP
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if or .Values.persistence.enabled .Values.smtpTls.certSecret }}
+          volumeMounts:
+            {{- if .Values.persistence.enabled }}
+            - name: data
+              mountPath: /data
+            {{- end }}
+            {{- if .Values.smtpTls.certSecret }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if or .Values.persistence.enabled .Values.smtpTls.certSecret }}
+      volumes:
+        {{- if .Values.persistence.enabled }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (include "bailee.fullname" .) }}
+        {{- end }}
+        {{- if .Values.smtpTls.certSecret }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.smtpTls.certSecret }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

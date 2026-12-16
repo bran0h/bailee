@@ -1,0 +1,106 @@
+image:
+  repository: ghcr.io/bran0h/bailee
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# bailee keeps its index in memory, so run exactly one replica.
+
+# Message limits.
+maxMessages: 5000
+maxSizeMb: 32
+# Delete messages older than this, e.g. "7d". Empty keeps them until maxMessages.
+maxAge: ""
+
+# Keep messages across restarts on a PersistentVolumeClaim.
+persistence:
+  enabled: false
+  size: 1Gi
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  # Use an existing claim instead of creating one.
+  existingClaim: ""
+
+# Basic auth for the web UI, API and MCP endpoint.
+uiAuth:
+  enabled: false
+  # Secret with a key "ui-auth" holding "user:password". Created from
+  # username/password below when empty.
+  existingSecret: ""
+  username: admin
+  password: ""
+
+# Upstream SMTP servers that messages can be released to, as NAME=URL,
+# e.g. gmail=smtp://user:pass@smtp.gmail.com:587?tls=required.
+# Stored in a Secret because the URLs usually contain credentials.
+relays: []
+relaysExistingSecret: ""   # Secret with a key "relays" (comma-separated NAME=URL list)
+
+# POST every new message to these URLs (Slack and Discord URLs get a chat message).
+webhooks: []
+webhookSecret: ""
+# Public URL of the web UI, for links in webhook messages. Defaults to the
+# first ingress host when ingress is enabled.
+publicUrl: ""
+
+# SMTP TLS. STARTTLS is off by default because many clients upgrade
+# automatically and then reject a self-signed certificate.
+smtpTls:
+  starttls: false
+  require: false
+  # Also listen for implicit TLS (SMTPS) on this port.
+  smtps: false
+  smtpsPort: 1465
+  # kubernetes.io/tls Secret to use; a self-signed certificate is generated when empty.
+  certSecret: ""
+
+# Extra environment variables for the container (see `bailee --help`).
+extraEnv: []
+
+service:
+  type: ClusterIP
+  smtpPort: 1025
+  httpPort: 8025
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mail.example.test
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 512Mi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]

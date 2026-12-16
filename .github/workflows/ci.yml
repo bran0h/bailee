@@ -70,3 +70,25 @@ jobs:
       - name: Smoke test
         if: runner.os != 'Windows'
         run: python3 ../scripts/smoke-test.py target/release/bailee
+
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint --strict charts/bailee
+      - name: Render with every option
+        run: |
+          cat > all.yaml <<'VALUES'
+          uiAuth: {enabled: true, password: x}
+          persistence: {enabled: true}
+          maxAge: 7d
+          relays: ["a=smtp://h:25"]
+          webhooks: ["https://hooks.slack.com/x"]
+          webhookSecret: s
+          smtpTls: {starttls: true, smtps: true, certSecret: tls}
+          ingress: {enabled: true}
+          VALUES
+          helm lint --strict charts/bailee -f all.yaml
+          helm template t charts/bailee -f all.yaml > /dev/null
