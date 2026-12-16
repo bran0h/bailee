@@ -47,6 +47,27 @@ impl Overview {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_only_message_has_no_text_part() {
+        let raw = b"Subject: x\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n";
+        let o = overview(raw);
+        assert!(o.has_html);
+        assert!(!o.has_text);
+        assert_eq!(o.snippet, "hi");
+    }
+
+    #[test]
+    fn alternative_message_has_both() {
+        let raw = b"Subject: x\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n--b--\r\n";
+        let o = overview(raw);
+        assert!(o.has_html && o.has_text);
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct HeaderLine {
     pub name: String,
@@ -106,7 +127,9 @@ pub fn overview(raw: &[u8]) -> Overview {
     };
 
     let has_html = msg.html_body.iter().any(|&i| msg.parts.get(i as usize).is_some_and(|p| p.is_text_html()));
-    let has_text = !msg.text_body.is_empty();
+    // mail-parser lists an HTML part under text_body when there is no
+    // text/plain alternative, so only count real plain-text parts.
+    let has_text = msg.text_body.iter().any(|&i| msg.parts.get(i as usize).is_some_and(|p| p.is_text() && !p.is_text_html()));
     let snippet = msg
         .body_text(0)
         .map(|t| make_snippet(&t, 220))
