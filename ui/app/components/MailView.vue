@@ -1,7 +1,7 @@
 <script setup lang="ts">
 const { state, select, setRead, remove, release, openAttached } = useMailbox()
 
-type Tab = 'html' | 'text' | 'headers' | 'raw'
+type Tab = 'html' | 'text' | 'headers' | 'raw' | 'check'
 type Width = 'full' | 'tablet' | 'phone'
 
 const detail = ref<Detail | null>(null)
@@ -10,6 +10,7 @@ const tab = ref<Tab>('html')
 const width = ref<Width>((typeof localStorage !== 'undefined' && localStorage.getItem('bailee:width') as Width) || 'full')
 const raw = ref<string | null>(null)
 const copied = ref(false)
+const checkCounts = ref<{ errors: number, warnings: number } | null>(null)
 
 watch(width, w => localStorage.setItem('bailee:width', w))
 
@@ -54,6 +55,7 @@ watch(() => state.selectedId, async (id) => {
   const mine = ++seq
   raw.value = null
   releaseOpen.value = false
+  checkCounts.value = null
   error.value = null
   if (!id) { detail.value = null; return }
   try {
@@ -92,6 +94,7 @@ const tabs = computed(() => {
     ['text', 'Text', !!d?.text],
     ['headers', 'Headers', true],
     ['raw', 'Source', true],
+    ['check', 'Check', true],
   ] as const).filter(t => t[2])
 })
 
@@ -186,7 +189,14 @@ defineExpose({ toggleRead: () => detail.value && setRead(detail.value.id, !isRea
 
         <nav class="tabs">
           <div class="seg">
-            <button v-for="[key, label] in tabs" :key="key" :class="{ on: tab === key }" @click="tab = key">{{ label }}</button>
+            <button v-for="[key, label] in tabs" :key="key" :class="{ on: tab === key }" @click="tab = key">
+              {{ label }}
+              <span
+                v-if="key === 'check' && checkCounts && (checkCounts.errors || checkCounts.warnings)"
+                class="badge" :class="{ error: checkCounts.errors }"
+                :title="`${checkCounts.errors} errors, ${checkCounts.warnings} warnings`"
+              >{{ checkCounts.errors || checkCounts.warnings }}</span>
+            </button>
           </div>
           <div class="spacer" />
           <div v-if="tab === 'html'" class="seg icons">
@@ -215,6 +225,7 @@ defineExpose({ toggleRead: () => detail.value && setRead(detail.value.id, !isRea
             <tr v-for="(h, i) in detail.headers" :key="i"><th>{{ h.name }}</th><td>{{ h.value }}</td></tr>
           </tbody>
         </table>
+        <Checks v-else-if="tab === 'check'" :detail="detail" @counts="checkCounts = $event" />
         <pre v-else class="text raw">{{ raw ?? 'Loading…' }}</pre>
       </div>
     </template>
@@ -285,6 +296,12 @@ defineExpose({ toggleRead: () => detail.value && setRead(detail.value.id, !isRea
 }
 .seg.icons button, .seg.icons a { padding: 5px 8px; }
 .seg button:hover, .seg a:hover { color: var(--text-1); }
+.badge {
+  display: inline-grid; place-items: center; min-width: 16px; height: 16px; margin-left: 5px; padding: 0 4px;
+  border-radius: 8px; font-size: 10.5px; font-weight: 700; color: #fff; background: #d97706;
+}
+.badge.error { background: var(--danger); }
+.seg button { display: inline-flex; align-items: center; }
 .seg button.on { background: var(--panel); color: var(--text-1); box-shadow: var(--shadow-sm); }
 
 .body { flex: 1; min-height: 0; overflow: auto; }
