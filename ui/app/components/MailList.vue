@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { state, select, load } = useMailbox()
+const { state, select, load, toggleChecked } = useMailbox()
 
 const now = ref(Date.now())
 let tick: ReturnType<typeof setInterval>
@@ -39,7 +39,13 @@ function sender(m: Summary) {
     </div>
 
     <TransitionGroup name="row" tag="ul">
-      <li v-for="m in state.items" :key="m.id">
+      <li v-for="m in state.items" :key="m.id" :class="{ selecting: state.checked.size > 0, checked: state.checked.has(m.id) }">
+        <button
+          class="check" role="checkbox" :aria-checked="state.checked.has(m.id)" :aria-label="`Select ${m.subject || 'message'}`"
+          @click="toggleChecked(m.id, $event.shiftKey)"
+        >
+          <Icon v-if="state.checked.has(m.id)" name="check" :size="13" />
+        </button>
         <button
           class="row" :data-id="m.id"
           :class="{ unread: !m.read, active: m.id === state.selectedId }"
@@ -77,6 +83,23 @@ function sender(m: Summary) {
   background: var(--panel);
 }
 ul { list-style: none; margin: 0; padding: 6px; }
+li { position: relative; }
+.check {
+  all: unset; box-sizing: border-box; cursor: pointer;
+  position: absolute; z-index: 1; left: 12px; top: 11px;
+  width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center;
+  opacity: 0; transition: opacity .12s;
+}
+.check::before {
+  content: ''; position: absolute; inset: 9px; border-radius: 5px;
+  border: 1.5px solid var(--text-3); background: var(--panel);
+}
+.check :deep(.icon) { position: relative; color: #fff; }
+li:hover .check, li.selecting .check, .check:focus-visible { opacity: 1; }
+li.checked .check::before { background: var(--accent); border-color: var(--accent); }
+li.checked .row { background: var(--selected); }
+.check:focus-visible::before { outline: 2px solid var(--accent); outline-offset: 2px; }
 .row {
   all: unset;
   box-sizing: border-box;

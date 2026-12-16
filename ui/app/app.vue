@@ -5,6 +5,20 @@ const { state } = mb
 const search = ref<HTMLInputElement>()
 const view = ref<{ toggleRead: () => void }>()
 const confirmClear = ref(false)
+const sidebar = ref(true)
+const narrow = ref(false)
+
+const scopeLabel = computed(() => state.scope.project ? `Project: ${state.scope.project}` : state.scope.to ? state.scope.to : null)
+const allChecked = computed(() => state.items.length > 0 && state.items.every(m => state.checked.has(m.id)))
+const someChecked = computed(() => state.checked.size > 0)
+
+function toggleSidebar() {
+  sidebar.value = !sidebar.value
+  localStorage.setItem('bailee:sidebar', sidebar.value ? '1' : '0')
+}
+function onPicked() {
+  if (narrow.value) sidebar.value = false
+}
 let confirmTimer: ReturnType<typeof setTimeout>
 
 type Theme = 'system' | 'light' | 'dark'
@@ -47,8 +61,12 @@ function onKey(e: KeyboardEvent) {
     case 'k': case 'ArrowUp': mb.selectRelative(-1); break
     case '/': search.value?.focus(); break
     case 'u': view.value?.toggleRead(); break
-    case 'Escape': mb.select(null); break
-    case 'Delete': case 'Backspace': case '#': if (state.selectedId) mb.remove(state.selectedId); break
+    case 'x': if (state.selectedId) mb.toggleChecked(state.selectedId); break
+    case 'Escape': if (state.checked.size) mb.checkAll(false); else mb.select(null); break
+    case 'Delete': case 'Backspace': case '#':
+      if (state.checked.size) mb.bulk('delete')
+      else if (state.selectedId) mb.remove(state.selectedId)
+      break
     default: return
   }
   e.preventDefault()
@@ -56,6 +74,8 @@ function onKey(e: KeyboardEvent) {
 
 onMounted(() => {
   theme.value = (localStorage.getItem('bailee:theme') as Theme) || 'system'
+  narrow.value = window.matchMedia('(max-width: 1100px)').matches
+  sidebar.value = !narrow.value && localStorage.getItem('bailee:sidebar') !== '0'
   applyTheme()
   mb.start()
   window.addEventListener('keydown', onKey)
@@ -64,9 +84,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 </script>
 
 <template>
-  <div class="app" :class="{ reading: !!state.selectedId }">
+  <div class="app" :class="{ reading: !!state.selectedId, 'with-sidebar': sidebar }">
     <header class="topbar">
       <div class="brand">
+        <button class="btn ghost" title="Toggle mailboxes" @click="toggleSidebar"><Icon name="menu" /></button>
         <img src="/favicon.svg" alt="" width="26" height="26">
         <span>bailee</span>
       </div>
@@ -95,6 +116,26 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
     </header>
 
     <div class="subbar">
+      <button
+        class="checkall" role="checkbox" :aria-checked="allChecked ? 'true' : someChecked ? 'mixed' : 'false'"
+        :class="{ on: allChecked, mixed: someChecked && !allChecked }" title="Select all" :disabled="!state.items.length"
+        @click="mb.checkAll(!allChecked)"
+      >
+        <Icon v-if="allChecked" name="check" :size="12" />
+      </button>
+      <template v-if="someChecked">
+        <span class="count"><strong>{{ state.checked.size }}</strong> selected</span>
+        <div class="spacer" />
+        <button class="btn ghost small" @click="mb.bulk('read')"><Icon name="mailOpen" :size="14" /> Mark read</button>
+        <button class="btn ghost small" @click="mb.bulk('unread')"><Icon name="mail" :size="14" /> Mark unread</button>
+        <button class="btn ghost small danger" @click="mb.bulk('delete')"><Icon name="trash" :size="14" /> Delete</button>
+        <button class="btn ghost small" title="Clear selection (Esc)" @click="mb.checkAll(false)"><Icon name="x" :size="14" /></button>
+      </template>
+      <template v-else>
+      <span v-if="scopeLabel" class="scope">
+        {{ scopeLabel }}
+        <button title="Show all mail" @click="mb.setScope({})"><Icon name="x" :size="12" /></button>
+      </span>
       <span class="count">
         <strong>{{ state.total }}</strong> {{ state.total === 1 ? 'message' : 'messages' }}
         <template v-if="state.unread"> · <span class="accent">{{ state.unread }} unread</span></template>
@@ -104,9 +145,12 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
       <button class="btn ghost small danger" :class="{ confirm: confirmClear }" :disabled="!state.total && !confirmClear" @click="clearAll">
         <Icon name="trash" :size="14" /> {{ confirmClear ? 'Click again to delete all' : 'Delete all' }}
       </button>
+      </template>
     </div>
 
     <main class="panes">
+      <Sidebar v-if="sidebar" @picked="onPicked" />
+      <div v-if="sidebar && narrow" class="scrim" @click="sidebar = false" />
       <MailList />
       <MailView ref="view" />
     </main>

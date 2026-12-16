@@ -8,6 +8,8 @@ export interface Summary {
   received_at: string
   envelope_from: string
   envelope_to: string[]
+  helo: string
+  project: string | null
   subject: string | null
   from: Mailbox[]
   to: Mailbox[]
@@ -28,6 +30,7 @@ export interface Attachment {
   size: number
   content_id: string | null
   inline: boolean
+  is_message: boolean
 }
 
 export type Detail = Omit<Summary, 'attachments'> & {
@@ -42,6 +45,26 @@ export interface Info {
   smtp: string
   messages: number
   max_messages: number
+  persistent: boolean
+  relays: Relay[]
+}
+
+export interface Relay {
+  name: string
+  host: string
+  port: number | null
+  email: string | null
+}
+
+export interface MailboxCount {
+  name: string
+  total: number
+  unread: number
+}
+
+export interface Scope {
+  to?: string
+  project?: string
 }
 
 type ServerEvent =
@@ -63,12 +86,38 @@ const state = reactive({
   selectedId: null as string | null,
   info: null as Info | null,
   notify: false,
+  scope: {} as Scope,
+  mailboxes: { recipients: [] as MailboxCount[], projects: [] as MailboxCount[] },
+  checked: new Set<string>(),
 })
 
 let ws: WebSocket | null = null
 let retry = 0
 let started = false
 let searchTimer: ReturnType<typeof setTimeout> | undefined
+let mailboxTimer: ReturnType<typeof setTimeout> | undefined
+
+function inScope(m: Summary) {
+  const { to, project } = state.scope
+  if (project && m.project !== project) return false
+  if (to) {
+    const t = to.toLowerCase()
+    const all = [...m.envelope_to, ...[...m.to, ...m.cc].map(a => a.address ?? '')]
+    if (!all.some(a => a.toLowerCase() === t)) return false
+  }
+  return true
+}
+
+async function loadMailboxes() {
+  const res = await $fetch<{ recipients: MailboxCount[], projects: MailboxCount[] }>('/api/mailboxes').catch(() => null)
+  if (res) state.mailboxes = res
+}
+
+/** Counts change with almost every event; refresh them at most every 300 ms. */
+function refreshMailboxes() {
+  clearTimeout(mailboxTimer)
+  mailboxTimer = setTimeout(loadMailboxes, 300)
+}
 
 function matchesQuery(m: Summary, q: string) {
   const terms = q.toLowerCase().split(/\s+/).filter(Boolean)
@@ -84,7 +133,13 @@ async function load(append = false) {
   state.loading = true
   try {
     const res = await $fetch<{ total: number, unread: number, items: Summary[] }>('/api/messages', {
-      query: { q: state.query || undefined, limit: PAGE, offset: append ? state.items.length : 0 },
+      query: {
+        q: state.query || undefined,
+        to: state.scope.to,
+        project: state.scope.project,
+        limit: PAGE,
+        offset: append ? state.items.length : 0,
+      },
     })
     state.items = append ? [...state.items, ...res.items] : res.items
     state.total = res.total
@@ -109,7 +164,7 @@ function notifyNew(m: Summary) {
 function onEvent(e: ServerEvent) {
   switch (e.type) {
     case 'created':
-      if (matchesQuery(e.message, state.query)) {
+      if (inScope(e.message) && matchesQuery(e.message, state.query)) {
         state.items.unshift(e.message)
         state.total++
         state.unread++
@@ -130,6 +185,7 @@ function onEvent(e: ServerEvent) {
       const gone = new Set(e.ids)
       const removed = state.items.filter(m => gone.has(m.id))
       state.items = state.items.filter(m => !gone.has(m.id))
+      for (const id of e.ids) state.checked.delete(id)
       state.total = Math.max(0, state.total - removed.length)
       state.unread = Math.max(0, state.unread - removed.filter(m => !m.read).length)
       if (state.info) state.info.messages = Math.max(0, state.info.messages - e.ids.length)
@@ -140,6 +196,7 @@ function onEvent(e: ServerEvent) {
       state.items = []
       state.total = 0
       state.unread = 0
+      state.checked.clear()
       if (state.info) state.info.messages = 0
       select(null)
       break
@@ -148,6 +205,7 @@ function onEvent(e: ServerEvent) {
       loadInfo()
       break
   }
+  refreshMailboxes()
 }
 
 function connect() {
@@ -157,7 +215,7 @@ function connect() {
     const wasReconnect = retry > 0
     state.connected = true
     retry = 0
-    if (wasReconnect) { load(); loadInfo() }
+    if (wasReconnect) { load(); loadInfo(); loadMailboxes() }
   }
   ws.onmessage = ev => onEvent(JSON.parse(ev.data))
   ws.onclose = () => {
@@ -204,6 +262,54 @@ async function clearAll() {
   await $fetch('/api/messages', { method: 'DELETE' })
 }
 
+function setScope(scope: Scope) {
+  state.scope = scope
+  state.checked.clear()
+  load()
+}
+
+function toggleChecked(id: string, range = false) {
+  if (range && state.checked.size) {
+    // Shift-click: select everything between the last checked row and this one.
+    const ids = state.items.map(m => m.id)
+    const last = [...state.checked].at(-1)!
+    const i = ids.indexOf(last)
+    const j = ids.indexOf(id)
+    const a = Math.min(i, j)
+    const b = Math.max(i, j)
+    if (a >= 0) {
+      for (const x of ids.slice(a, b + 1)) state.checked.add(x)
+      return
+    }
+  }
+  if (state.checked.has(id)) state.checked.delete(id)
+  else state.checked.add(id)
+}
+
+function checkAll(on: boolean) {
+  state.checked.clear()
+  if (on) for (const m of state.items) state.checked.add(m.id)
+}
+
+async function bulk(action: 'delete' | 'read' | 'unread') {
+  const ids = [...state.checked]
+  if (!ids.length) return
+  if (action === 'delete') {
+    state.checked.clear()
+    if (state.selectedId && ids.includes(state.selectedId)) select(null)
+  }
+  await $fetch('/api/messages/bulk', { method: 'POST', body: { ids, action } })
+}
+
+async function release(id: string, relay: string, to: string[]) {
+  return await $fetch<{ ok: boolean, to: string[] }>(`/api/messages/${id}/release`, { method: 'POST', body: { relay, to } })
+}
+
+async function openAttached(id: string, index: number) {
+  const res = await $fetch<{ id: string }>(`/api/messages/${id}/attachments/${index}/open`, { method: 'POST' })
+  select(res.id)
+}
+
 function setQuery(q: string) {
   state.query = q
   clearTimeout(searchTimer)
@@ -230,6 +336,7 @@ function start() {
   if (initial) state.selectedId = initial
   load()
   loadInfo()
+  loadMailboxes()
   connect()
 }
 
@@ -237,5 +344,6 @@ export function useMailbox() {
   return {
     state,
     start, load, select, selectRelative, setRead, markAllRead, remove, clearAll, setQuery, toggleNotify,
+    setScope, toggleChecked, checkAll, bulk, release, openAttached,
   }
 }
