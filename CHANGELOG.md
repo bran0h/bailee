@@ -16,10 +16,21 @@ All notable changes to bailee. Generated from commit messages with [git-cliff](h
 
 - **server:** No ANSI colors in logs when output is not a terminal ([711684a](https://github.com/bran0h/bailee/commit/711684a23837c82175a3fb5268480df6148f82e1))
 
+### Performance
+
+- **server:** Index messages in one BTreeMap ordered by id ([02b196b](https://github.com/bran0h/bailee/commit/02b196b7fe26ab5c8da5993512c79041ef3bb4a4))
+- **server:** Don't keep oversized buffers for stored messages ([d403243](https://github.com/bran0h/bailee/commit/d4032433a9c200fc10c4eedb1a67215fd3493bdc))
+- **server:** Borrow message bodies when building MailHog JSON ([ae8e26f](https://github.com/bran0h/bailee/commit/ae8e26f064c494dff8e8d57f7c39367cda842688))
+- Benchmark against MailHog ([65a5373](https://github.com/bran0h/bailee/commit/65a5373f4b0ca72d0539f1308e065bd4dabadee2))
+
 ### Documentation
 
 - Add the brew trust step to the Homebrew instructions ([89f3332](https://github.com/bran0h/bailee/commit/89f333291643b915b75a37a3701f588e6c558c51))
 - Testcontainers examples ([783eff7](https://github.com/bran0h/bailee/commit/783eff77d0af8d9a1edd66b4bcf30be92106e6ad))
+
+### Build and CI
+
+- Changelog and release notes with git-cliff ([e07a1ba](https://github.com/bran0h/bailee/commit/e07a1ba5fc30c187c1c09672d726dfbeefcb6377))
 
 ## [0.1.0](https://github.com/bran0h/bailee/releases/tag/v0.1.0) - 2026-12-16
 
