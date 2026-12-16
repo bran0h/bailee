@@ -43,6 +43,8 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(prometheus))
         .route("/api/messages", get(list).delete(clear))
         .route("/api/messages/read", post(mark_all_read))
+        .route("/api/messages/bulk", post(bulk))
+        .route("/api/mailboxes", get(mailboxes))
         .route("/api/messages/latest", get(latest))
         .route("/api/messages/{id}", get(detail).delete(delete_one).patch(update))
         .route("/api/messages/{id}/raw", get(raw))
@@ -218,6 +220,33 @@ async fn update(State(s): State<AppState>, Path(id): Path<String>, Json(p): Json
         None => s.store.get(&id).map(|(s, _)| s),
     };
     summary.map(Json).ok_or_else(not_found)
+}
+
+async fn mailboxes(State(s): State<AppState>) -> Json<crate::store::Mailboxes> {
+    Json(s.store.mailboxes())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BulkAction {
+    Delete,
+    Read,
+    Unread,
+}
+
+#[derive(Deserialize)]
+struct BulkReq {
+    ids: Vec<String>,
+    action: BulkAction,
+}
+
+async fn bulk(State(s): State<AppState>, Json(r): Json<BulkReq>) -> Json<serde_json::Value> {
+    let affected = match r.action {
+        BulkAction::Delete => s.store.delete_many(&r.ids).len(),
+        BulkAction::Read => s.store.set_read_many(&r.ids, true).len(),
+        BulkAction::Unread => s.store.set_read_many(&r.ids, false).len(),
+    };
+    Json(json!({ "affected": affected }))
 }
 
 async fn mark_all_read(State(s): State<AppState>) -> StatusCode {
