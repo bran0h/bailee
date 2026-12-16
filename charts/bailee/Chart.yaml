@@ -8,4 +8,5 @@ home: https://github.com/bran0h/bailee
 sources:
   - https://github.com/bran0h/bailee
 keywords: [smtp, email, testing, mailhog, mail-catcher]
-license: MIT
+annotations:
+  artifacthub.io/license: MIT
