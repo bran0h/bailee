@@ -72,6 +72,8 @@ kbd {
 .btn:disabled { opacity: .4; cursor: default; }
 .btn.small { height: 28px; font-size: 12.5px; }
 .btn.danger:hover:not(:disabled), .btn.danger.confirm { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.btn.primary { background: var(--accent); color: #fff; }
+.btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 85%, #000); color: #fff; }
 .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* Layout */
