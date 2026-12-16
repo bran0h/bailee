@@ -1,3 +1,4 @@
+mod auth;
 mod extract;
 mod http;
 mod linkcheck;
@@ -53,6 +54,10 @@ struct Args {
     #[arg(long, env = "BAILEE_RELAY_ALLOW_ANY")]
     relay_allow_any: bool,
 
+    /// Protect the web UI and API with HTTP basic auth, as user:password
+    #[arg(long, env = "BAILEE_UI_AUTH")]
+    ui_auth: Option<String>,
+
     /// Hostname announced in the SMTP greeting
     #[arg(long, env = "BAILEE_HOSTNAME", default_value = "bailee")]
     hostname: String,
@@ -73,6 +78,11 @@ async fn main() -> std::io::Result<()> {
 
     let args = Args::parse();
     let store = Arc::new(store::Store::new(args.max_messages, args.storage.clone())?);
+
+    let auth = match args.ui_auth.as_deref() {
+        Some(spec) => Some(auth::Credentials::parse(spec).ok_or_else(|| std::io::Error::other("--ui-auth must be user:password"))?),
+        None => None,
+    };
 
     let relays = Arc::new(relay::Relays::load(args.relay_config.as_deref(), &args.relays, args.relay_allow_any)?);
     for r in relays.list() {
@@ -97,7 +107,11 @@ async fn main() -> std::io::Result<()> {
         store,
         relays,
         smtp_addr: args.smtp,
-    });
+    })
+    .layer(axum::middleware::from_fn_with_state(auth.clone(), auth::require));
+    if auth.is_some() {
+        info!("web UI and API require basic auth");
+    }
     axum::serve(http_listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

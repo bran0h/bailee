@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/info", get(info))
         .route("/metrics", get(prometheus))
+        .route("/healthz", get(|| async { "ok" }))
         .route("/api/messages", get(list).delete(clear))
         .route("/api/messages/read", post(mark_all_read))
         .route("/api/messages/bulk", post(bulk))
