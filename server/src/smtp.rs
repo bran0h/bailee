@@ -1,0 +1,292 @@
+//! A small, permissive SMTP server (RFC 5321 subset) that accepts everything
+//! and hands each message to the store. No TLS, any AUTH succeeds.
+
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use bytes::{Bytes, BytesMut};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tracing::{debug, info, warn};
+
+use crate::store::Store;
+
+const MAX_LINE: usize = 4096;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_RECIPIENTS: usize = 1000;
+
+#[derive(Clone)]
+pub struct Config {
+    pub hostname: String,
+    pub max_size: usize,
+}
+
+pub async fn serve(listener: TcpListener, store: Arc<Store>, cfg: Config) {
+    let cfg = Arc::new(cfg);
+    loop {
+        match listener.accept().await {
+            Ok((sock, peer)) => {
+                let _ = sock.set_nodelay(true);
+                let store = store.clone();
+                let cfg = cfg.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle(sock, peer, store, cfg).await {
+                        debug!(%peer, "smtp session ended: {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                warn!("smtp accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+enum Line {
+    Data(Vec<u8>),
+    TooLong,
+    Eof,
+}
+
+/// Read one line (including the terminator), refusing to buffer more than `max` bytes.
+async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>, max: usize) -> std::io::Result<Line> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = timeout(IDLE_TIMEOUT, r.fill_buf())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout"))??;
+        if available.is_empty() {
+            return Ok(if buf.is_empty() && !too_long { Line::Eof } else if too_long { Line::TooLong } else { Line::Data(std::mem::take(buf)) });
+        }
+        let (chunk, done) = match memchr(b'\n', available) {
+            Some(i) => (&available[..=i], true),
+            None => (available, false),
+        };
+        let n = chunk.len();
+        if !too_long {
+            if buf.len() + n > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        r.consume(n);
+        if done {
+            return Ok(if too_long { Line::TooLong } else { Line::Data(std::mem::take(buf)) });
+        }
+    }
+}
+
+fn memchr(needle: u8, hay: &[u8]) -> Option<usize> {
+    hay.iter().position(|&b| b == needle)
+}
+
+/// Extract the address from `FROM:<a@b> SIZE=..` / `TO:<a@b>`.
+fn parse_path(arg: &str) -> Option<String> {
+    let colon = arg.find(':')?;
+    let rest = arg[colon + 1..].trim_start();
+    if let Some(stripped) = rest.strip_prefix('<') {
+        let end = stripped.find('>')?;
+        Some(stripped[..end].to_owned())
+    } else {
+        rest.split_whitespace().next().map(str::to_owned)
+    }
+}
+
+async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<Config>) -> std::io::Result<()> {
+    let (rd, mut wr) = sock.into_split();
+    let mut rd = BufReader::with_capacity(64 * 1024, rd);
+    let host = &cfg.hostname;
+
+    wr.write_all(format!("220 {host} ESMTP bailee ready\r\n").as_bytes()).await?;
+
+    let mut from: Option<String> = None;
+    let mut rcpts: Vec<String> = Vec::new();
+    let mut line = Vec::with_capacity(512);
+
+    loop {
+        let raw = match read_line(&mut rd, &mut line, MAX_LINE).await? {
+            Line::Eof => return Ok(()),
+            Line::TooLong => {
+                wr.write_all(b"500 5.5.2 Line too long\r\n").await?;
+                continue;
+            }
+            Line::Data(d) => d,
+        };
+        let text = String::from_utf8_lossy(&raw);
+        let text = text.trim_end_matches(['\r', '\n']);
+        let (verb, arg) = match text.split_once(' ') {
+            Some((v, a)) => (v, a.trim()),
+            None => (text, ""),
+        };
+
+        match verb.to_ascii_uppercase().as_str() {
+            "EHLO" => {
+                from = None;
+                rcpts.clear();
+                let reply = format!(
+                    "250-{host} greets {arg}\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250-ENHANCEDSTATUSCODES\r\n250-SIZE {}\r\n250-AUTH PLAIN LOGIN CRAM-MD5\r\n250 HELP\r\n",
+                    cfg.max_size
+                );
+                wr.write_all(reply.as_bytes()).await?;
+            }
+            "HELO" => {
+                from = None;
+                rcpts.clear();
+                wr.write_all(format!("250 {host}\r\n").as_bytes()).await?;
+            }
+            "AUTH" => {
+                let mut parts = arg.split_whitespace();
+                let mech = parts.next().unwrap_or_default().to_ascii_uppercase();
+                let initial = parts.next();
+                let ok = match mech.as_str() {
+                    "PLAIN" => {
+                        if initial.is_none() {
+                            wr.write_all(b"334 \r\n").await?;
+                            if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
+                                return Ok(());
+                            }
+                        }
+                        true
+                    }
+                    "LOGIN" => {
+                        if initial.is_none() {
+                            wr.write_all(b"334 VXNlcm5hbWU6\r\n").await?;
+                            if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
+                                return Ok(());
+                            }
+                        }
+                        wr.write_all(b"334 UGFzc3dvcmQ6\r\n").await?;
+                        if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
+                            return Ok(());
+                        }
+                        true
+                    }
+                    "CRAM-MD5" => {
+                        // base64("<bailee@localhost>")
+                        wr.write_all(b"334 PGJhaWxlZUBsb2NhbGhvc3Q+\r\n").await?;
+                        if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
+                            return Ok(());
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if ok {
+                    wr.write_all(b"235 2.7.0 Authentication successful\r\n").await?;
+                } else {
+                    wr.write_all(b"504 5.5.4 Unrecognized authentication type\r\n").await?;
+                }
+            }
+            "MAIL" => match parse_path(arg) {
+                Some(addr) => {
+                    from = Some(addr);
+                    rcpts.clear();
+                    wr.write_all(b"250 2.1.0 Ok\r\n").await?;
+                }
+                None => wr.write_all(b"501 5.5.4 Syntax: MAIL FROM:<address>\r\n").await?,
+            },
+            "RCPT" => {
+                if from.is_none() {
+                    wr.write_all(b"503 5.5.1 Need MAIL command\r\n").await?;
+                } else if rcpts.len() >= MAX_RECIPIENTS {
+                    wr.write_all(b"452 4.5.3 Too many recipients\r\n").await?;
+                } else {
+                    match parse_path(arg) {
+                        Some(addr) => {
+                            rcpts.push(addr);
+                            wr.write_all(b"250 2.1.5 Ok\r\n").await?;
+                        }
+                        None => wr.write_all(b"501 5.5.4 Syntax: RCPT TO:<address>\r\n").await?,
+                    }
+                }
+            }
+            "DATA" => {
+                if from.is_none() || rcpts.is_empty() {
+                    wr.write_all(b"503 5.5.1 Need RCPT command\r\n").await?;
+                    continue;
+                }
+                wr.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await?;
+                match read_data(&mut rd, &mut line, cfg.max_size).await? {
+                    None => return Ok(()),
+                    Some(Err(())) => {
+                        wr.write_all(b"552 5.3.4 Message too big\r\n").await?;
+                    }
+                    Some(Ok(data)) => {
+                        let env_from = from.take().unwrap_or_default();
+                        let env_to = std::mem::take(&mut rcpts);
+                        let size = data.len();
+                        let id = store.insert(env_from.clone(), env_to, data);
+                        info!(%peer, %id, from = %env_from, size, "message received");
+                        wr.write_all(format!("250 2.0.0 Ok: queued as {id}\r\n").as_bytes()).await?;
+                    }
+                }
+                from = None;
+                rcpts.clear();
+            }
+            "RSET" => {
+                from = None;
+                rcpts.clear();
+                wr.write_all(b"250 2.0.0 Ok\r\n").await?;
+            }
+            "NOOP" => wr.write_all(b"250 2.0.0 Ok\r\n").await?,
+            "VRFY" => wr.write_all(b"252 2.1.5 Cannot VRFY user, but will accept message\r\n").await?,
+            "HELP" => wr.write_all(b"214 2.0.0 bailee: a fake SMTP server for development\r\n").await?,
+            "STARTTLS" => wr.write_all(b"454 4.7.0 TLS not available\r\n").await?,
+            "QUIT" => {
+                wr.write_all(b"221 2.0.0 Bye\r\n").await?;
+                return Ok(());
+            }
+            "" => {}
+            _ => wr.write_all(b"502 5.5.2 Command not recognized\r\n").await?,
+        }
+    }
+}
+
+/// Read DATA until a lone ".". Returns None on EOF, Some(Err) if the size limit was hit.
+async fn read_data<R: AsyncRead + Unpin>(
+    rd: &mut BufReader<R>,
+    line: &mut Vec<u8>,
+    max_size: usize,
+) -> std::io::Result<Option<Result<Bytes, ()>>> {
+    let mut data = BytesMut::with_capacity(16 * 1024);
+    let mut too_big = false;
+    loop {
+        // Body lines may legally be up to 1000 bytes, but be lenient.
+        let raw = match read_line(rd, line, 1024 * 1024).await? {
+            Line::Eof => return Ok(None),
+            Line::TooLong => {
+                too_big = true;
+                continue;
+            }
+            Line::Data(d) => d,
+        };
+        if raw == b".\r\n" || raw == b".\n" || raw == b"." {
+            break;
+        }
+        if too_big {
+            continue;
+        }
+        let content: &[u8] = if raw.first() == Some(&b'.') { &raw[1..] } else { &raw };
+        if data.len() + content.len() > max_size {
+            too_big = true;
+            data.clear();
+            continue;
+        }
+        // Normalize bare LF to CRLF so the stored message is canonical.
+        if content.ends_with(b"\r\n") {
+            data.extend_from_slice(content);
+        } else if let Some(stripped) = content.strip_suffix(b"\n") {
+            data.extend_from_slice(stripped);
+            data.extend_from_slice(b"\r\n");
+        } else {
+            data.extend_from_slice(content);
+        }
+    }
+    Ok(Some(if too_big { Err(()) } else { Ok(data.freeze()) }))
+}

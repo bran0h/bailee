@@ -1,0 +1,276 @@
+//! HTTP API, WebSocket event feed and the embedded web UI.
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{
+        Path, Query, State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use mail_parser::MimeHeaders;
+use rust_embed::Embed;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
+use tower_http::compression::CompressionLayer;
+
+use crate::{mail, store::Store};
+
+#[derive(Embed)]
+#[folder = "../ui/.output/public"]
+#[allow_missing = true]
+struct Assets;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub smtp_addr: String,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/info", get(info))
+        .route("/api/messages", get(list).delete(clear))
+        .route("/api/messages/read", post(mark_all_read))
+        .route("/api/messages/{id}", get(detail).delete(delete_one).patch(update))
+        .route("/api/messages/{id}/raw", get(raw))
+        .route("/api/messages/{id}/html", get(html))
+        .route("/api/messages/{id}/attachments/{index}", get(attachment))
+        .route("/api/messages/{id}/cid/{cid}", get(by_cid))
+        .route("/api/events", get(events))
+        .fallback(static_files)
+        .layer(CompressionLayer::new())
+        .with_state(state)
+}
+
+type ApiResult<T> = Result<T, (StatusCode, Json<serde_json::Value>)>;
+
+fn not_found() -> (StatusCode, Json<serde_json::Value>) {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })))
+}
+
+async fn info(State(s): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "name": "bailee",
+        "version": env!("CARGO_PKG_VERSION"),
+        "smtp": s.smtp_addr,
+        "messages": s.store.count(),
+        "max_messages": s.store.max(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    q: Option<String>,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Json<serde_json::Value> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let page = s.store.list(q.q.as_deref(), q.offset, limit);
+    Json(json!({
+        "total": page.total,
+        "unread": page.unread,
+        "offset": q.offset,
+        "items": page.items,
+    }))
+}
+
+async fn detail(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let (summary, raw) = s.store.get(&id).ok_or_else(not_found)?;
+    let body = tokio::task::spawn_blocking(move || mail::body(&raw))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "parse failed" }))))?;
+    let mut v = serde_json::to_value(summary).unwrap_or_default();
+    if let (Some(obj), Ok(serde_json::Value::Object(b))) = (v.as_object_mut(), serde_json::to_value(body)) {
+        obj.extend(b);
+    }
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct Patch {
+    read: Option<bool>,
+}
+
+async fn update(State(s): State<AppState>, Path(id): Path<String>, Json(p): Json<Patch>) -> ApiResult<impl IntoResponse> {
+    let summary = match p.read {
+        Some(r) => s.store.set_read(&id, r),
+        None => s.store.get(&id).map(|(s, _)| s),
+    };
+    summary.map(Json).ok_or_else(not_found)
+}
+
+async fn mark_all_read(State(s): State<AppState>) -> StatusCode {
+    s.store.mark_all_read();
+    StatusCode::NO_CONTENT
+}
+
+async fn delete_one(State(s): State<AppState>, Path(id): Path<String>) -> StatusCode {
+    if s.store.delete(&id) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+async fn clear(State(s): State<AppState>) -> StatusCode {
+    s.store.clear();
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct RawQuery {
+    #[serde(default)]
+    download: bool,
+}
+
+async fn raw(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<RawQuery>) -> ApiResult<Response> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    let mut res = Response::new(Body::from(raw));
+    let h = res.headers_mut();
+    if q.download {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("message/rfc822"));
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{id}.eml\"")) {
+            h.insert(header::CONTENT_DISPOSITION, v);
+        }
+    } else {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    }
+    Ok(res)
+}
+
+/// Strict CSP: no scripts, opaque origin. Remote images/styles allowed so
+/// emails render like they would in a mail client.
+const HTML_CSP: &str = "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; \
+img-src * data: blob:; style-src * 'unsafe-inline'; font-src * data:; media-src * data:";
+
+async fn html(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    let msg = mail::parse(&raw).ok_or_else(not_found)?;
+    let body = msg.body_html(0).ok_or_else(not_found)?;
+
+    let body = body.replace("cid:", &format!("/api/messages/{id}/cid/"));
+    let base = "<base target=\"_blank\">";
+    let doc = match find_ci(&body, "<head") .and_then(|i| body[i..].find('>').map(|j| i + j + 1)) {
+        Some(pos) => format!("{}{}{}", &body[..pos], base, &body[pos..]),
+        None => format!("<!DOCTYPE html><meta charset=\"utf-8\">{base}{body}"),
+    };
+
+    let mut res = Response::new(Body::from(doc));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(HTML_CSP));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    Ok(res)
+}
+
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    hay.as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn part_response(part: &mail_parser::MessagePart, download: bool) -> Response {
+    let ct = part
+        .content_type()
+        .map(|ct| match ct.subtype() {
+            Some(sub) => format!("{}/{}", ct.ctype(), sub),
+            None => ct.ctype().to_owned(),
+        })
+        .unwrap_or_else(|| "application/octet-stream".into());
+    let name = part.attachment_name().unwrap_or("attachment").replace(['"', '\r', '\n'], "");
+
+    let mut res = Response::new(Body::from(part.contents().to_vec()));
+    let h = res.headers_mut();
+    // Never let attachments render as active content on our origin.
+    let safe_ct = if ct.starts_with("image/") && ct != "image/svg+xml" { ct.as_str() } else if download { ct.as_str() } else { "application/octet-stream" };
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(safe_ct).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    let disp = if download { "attachment" } else { "inline" };
+    if let Ok(v) = HeaderValue::from_str(&format!("{disp}; filename=\"{name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    res
+}
+
+async fn attachment(State(s): State<AppState>, Path((id, index)): Path<(String, usize)>) -> ApiResult<Response> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    let msg = mail::parse(&raw).ok_or_else(not_found)?;
+    let part = msg.attachments().nth(index).ok_or_else(not_found)?;
+    Ok(part_response(part, true))
+}
+
+async fn by_cid(State(s): State<AppState>, Path((id, cid)): Path<(String, String)>) -> ApiResult<Response> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    let msg = mail::parse(&raw).ok_or_else(not_found)?;
+    let part = msg
+        .parts
+        .iter()
+        .find(|p| p.content_id().is_some_and(|c| c.trim_matches(['<', '>']) == cid))
+        .ok_or_else(not_found)?;
+    Ok(part_response(part, false))
+}
+
+async fn events(State(s): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| pump(socket, s.store))
+}
+
+async fn pump(mut socket: WebSocket, store: Arc<Store>) {
+    let mut rx = store.subscribe();
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                let text = match ev {
+                    Ok(e) => serde_json::to_string(&e).unwrap_or_default(),
+                    Err(RecvError::Lagged(_)) => r#"{"type":"resync"}"#.to_owned(),
+                    Err(RecvError::Closed) => return,
+                };
+                if socket.send(WsMessage::Text(text.into())).await.is_err() {
+                    return;
+                }
+            }
+            msg = socket.recv() => match msg {
+                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => return,
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn static_files(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.starts_with("api/") {
+        return not_found().into_response();
+    }
+    let (file, path) = match Assets::get(path).filter(|_| !path.is_empty()) {
+        Some(f) => (Some(f), path),
+        None => (Assets::get("index.html"), "index.html"),
+    };
+    let Some(file) = file else {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<h1>bailee</h1><p>UI not built. Run <code>pnpm generate</code> in <code>ui/</code> and rebuild, or use the API at <code>/api/messages</code>.</p>",
+        )
+            .into_response();
+    };
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache = if path.starts_with("_nuxt/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    (
+        [
+            (header::CONTENT_TYPE, mime.as_ref().to_owned()),
+            (header::CACHE_CONTROL, cache.to_owned()),
+        ],
+        file.data,
+    )
+        .into_response()
+}

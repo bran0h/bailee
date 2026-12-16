@@ -1,0 +1,4 @@
+server/target
+ui/node_modules
+ui/.nuxt
+ui/.output
