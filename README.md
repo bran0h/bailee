@@ -14,6 +14,7 @@ It's a single ~7 MB static binary (Rust, with the Nuxt UI embedded). It's also a
 - **Realistic preview.** HTML in a sandboxed iframe (scripts blocked) at desktop, tablet and phone widths, plus a simulated dark mode. Also text, headers and source views, inline `cid:` images, attachments, `.eml` export, and opening attached emails.
 - **Email checks.** Subject length, missing headers, plain-text alternative, one-click unsubscribe, Gmail's 102 KB clipping limit, images without alt, client compatibility hints (via [caniemail.com](https://www.caniemail.com)), and a broken link and image checker.
 - **Built for tests.** Wait for the next matching email instead of polling, and pull out links and verification codes in one call.
+- **MCP server.** AI agents (Claude Code, Cursor, …) can read, wait for and act on caught mail through `/mcp`.
 - **Mailboxes.** Group mail by recipient or by an `X-Bailee-Project` header.
 - **Release.** Forward a caught message to a real SMTP server to check it in a real inbox.
 - **Optional persistence.** Store messages on disk (`--storage`), one `.eml` plus a `.json` sidecar each.
@@ -58,6 +59,18 @@ curl "localhost:8025/api/messages/$ID/links"
 ```
 
 `latest` takes the same filters as the list endpoint: `to`, `from`, `subject`, `project`, `q`, `contains`, `since` (RFC 3339 or epoch milliseconds) and `after` (a message id). Without `wait` it answers immediately. With `wait` (`500ms`, `10s`, `2m`, max 120 s) it returns as soon as a match arrives, or `404` when time runs out.
+
+### With AI agents (MCP)
+
+bailee serves a [Model Context Protocol](https://modelcontextprotocol.io) endpoint at `/mcp` (Streamable HTTP). With Claude Code:
+
+```sh
+claude mcp add --transport http bailee http://localhost:8025/mcp
+```
+
+Then ask things like "sign up on localhost:3000 and confirm the email". The agent can call `wait_for_message` and `extract_links` itself. Tools: `get_server_info`, `list_messages`, `wait_for_message`, `get_message`, `get_raw_message`, `extract_links`, `extract_codes`, `check_links`, `list_mailboxes`, `mark_read`, `delete_messages` and `release_message`.
+
+If `--ui-auth` is set, pass the credentials as a header: `--header "Authorization: Basic $(printf user:pass | base64)"`.
 
 ### Coming from MailHog
 
@@ -143,6 +156,7 @@ All endpoints return JSON unless noted.
 | GET | `/api/relays` | Configured relays (no credentials) |
 | GET | `/api/info` | Version, SMTP address, counts, persistence |
 | WS | `/api/events` | `created`, `updated`, `deleted` and `cleared` events |
+| POST | `/mcp` | Model Context Protocol endpoint |
 | GET | `/metrics` | Prometheus metrics (text) |
 | GET | `/healthz` | `ok`, never behind auth |
 
