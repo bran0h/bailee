@@ -21,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tower_http::compression::CompressionLayer;
 
 use crate::{
-    mail,
+    mail, metrics,
     store::{Filter, Store},
 };
 
@@ -39,6 +39,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/info", get(info))
+        .route("/metrics", get(prometheus))
         .route("/api/messages", get(list).delete(clear))
         .route("/api/messages/read", post(mark_all_read))
         .route("/api/messages/{id}", get(detail).delete(delete_one).patch(update))
@@ -67,6 +68,10 @@ async fn info(State(s): State<AppState>) -> Json<serde_json::Value> {
         "max_messages": s.store.max(),
         "persistent": s.store.persistent(),
     }))
+}
+
+async fn prometheus() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], metrics::render())
 }
 
 #[derive(Deserialize)]
