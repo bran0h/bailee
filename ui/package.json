@@ -1,5 +1,5 @@
 {
-  "name": "ui",
+  "name": "bailee-ui",
   "type": "module",
   "private": true,
   "scripts": {
@@ -18,5 +18,11 @@
   "devDependencies": {
     "typescript": "^5.9.3",
     "vue-tsc": "^3.4.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bran0h/bailee.git",
+    "directory": "ui"
   }
 }

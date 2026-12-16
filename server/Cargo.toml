@@ -2,6 +2,12 @@
 name = "bailee"
 version = "0.1.0"
 edition = "2024"
+description = "A fast mail catcher for development: SMTP server, web UI and API in one binary"
+license = "MIT"
+repository = "https://github.com/bran0h/bailee"
+readme = "../README.md"
+keywords = ["smtp", "email", "testing", "mailhog", "development"]
+categories = ["development-tools::testing", "email"]
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
