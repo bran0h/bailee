@@ -457,5 +457,15 @@ async fn read_data<R: AsyncRead + Unpin>(
             data.extend_from_slice(content);
         }
     }
-    Ok(Some(if too_big { Err(()) } else { Ok(data.freeze()) }))
+    if too_big {
+        return Ok(Some(Err(())));
+    }
+    // The buffer grows in steps (16 KB to start), and a stored message keeps
+    // its whole allocation; copy it to an exact-size one when the slack is large.
+    let data = if data.capacity() - data.len() > 1024 {
+        Bytes::copy_from_slice(&data)
+    } else {
+        data.freeze()
+    };
+    Ok(Some(Ok(data)))
 }
