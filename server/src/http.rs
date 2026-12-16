@@ -30,6 +30,11 @@ use crate::{
 #[allow_missing = true]
 struct Assets;
 
+/// Whether the web UI was built before compiling (it is embedded at build time).
+pub fn ui_embedded() -> bool {
+    Assets::get("index.html").is_some()
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,

@@ -13,7 +13,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
 /// bailee: catches outgoing email during development and shows it in a web UI.
 #[derive(Parser, Debug)]
@@ -100,6 +100,11 @@ async fn main() -> std::io::Result<()> {
     let http_listener = TcpListener::bind(&args.http).await?;
     info!("SMTP listening on {}", smtp_listener.local_addr()?);
     info!("Web UI on http://{}", http_listener.local_addr()?);
+    if !http::ui_embedded() {
+        warn!(
+            "this build has no web UI; run `pnpm generate` in ui/ before `cargo build` (the API still works)"
+        );
+    }
 
     tokio::spawn(smtp::serve(
         smtp_listener,
