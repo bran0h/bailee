@@ -2,7 +2,7 @@
 //! optional on-disk persistence (one `.eml` + one `.json` sidecar per message).
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
 };
 
@@ -228,9 +228,9 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    /// Oldest first.
-    order: VecDeque<String>,
-    map: HashMap<String, Entry>,
+    /// Keyed by id. Ids are UUIDv7, which sort by creation time, so iteration
+    /// order is oldest first and listing needs no hashing or separate index.
+    entries: BTreeMap<String, Entry>,
 }
 
 enum PersistOp {
@@ -366,15 +366,16 @@ impl Store {
         for (id, meta) in metas {
             match std::fs::read(dir.join(format!("{id}.eml"))) {
                 Ok(raw) => {
-                    inner.order.push_back(id.clone());
-                    inner.map.insert(id, build_entry(meta, Bytes::from(raw)));
+                    inner
+                        .entries
+                        .insert(id, build_entry(meta, Bytes::from(raw)));
                 }
                 Err(e) => warn!("missing .eml for {id}: {e}"),
             }
         }
         info!(
             "loaded {} messages from {}",
-            inner.order.len(),
+            inner.entries.len(),
             dir.display()
         );
     }
@@ -396,9 +397,8 @@ impl Store {
     fn evict(&self) -> Vec<String> {
         let mut inner = self.inner.write();
         let mut evicted = Vec::new();
-        while inner.order.len() > self.max {
-            if let Some(old) = inner.order.pop_front() {
-                inner.map.remove(&old);
+        while inner.entries.len() > self.max {
+            if let Some((old, _)) = inner.entries.pop_first() {
                 evicted.push(old);
             }
         }
@@ -420,8 +420,7 @@ impl Store {
 
         {
             let mut inner = self.inner.write();
-            inner.order.push_back(id.clone());
-            inner.map.insert(id.clone(), entry);
+            inner.entries.insert(id.clone(), entry);
         }
         self.persist(PersistOp::Save(meta, raw));
         let evicted = self.evict();
@@ -440,9 +439,8 @@ impl Store {
         let inner = self.inner.read();
         let mut total = 0;
         let mut unread = 0;
-        let mut items = Vec::with_capacity(limit.min(inner.order.len()));
-        for id in inner.order.iter().rev() {
-            let Some(e) = inner.map.get(id) else { continue };
+        let mut items = Vec::with_capacity(limit.min(inner.entries.len()));
+        for e in inner.entries.values().rev() {
             if !f.matches(e) {
                 continue;
             }
@@ -466,10 +464,9 @@ impl Store {
         let f = filter.compile();
         let inner = self.inner.read();
         inner
-            .order
-            .iter()
+            .entries
+            .values()
             .rev()
-            .filter_map(|id| inner.map.get(id))
             .find(|e| f.matches(e))
             .map(|e| (e.summary.clone(), e.raw.clone()))
     }
@@ -508,15 +505,14 @@ impl Store {
     ) -> (usize, Vec<(Summary, Bytes)>) {
         let f = filter.compile();
         let inner = self.inner.read();
-        let iter: Box<dyn Iterator<Item = &String>> = if newest_first {
-            Box::new(inner.order.iter().rev())
+        let iter: Box<dyn Iterator<Item = &Entry>> = if newest_first {
+            Box::new(inner.entries.values().rev())
         } else {
-            Box::new(inner.order.iter())
+            Box::new(inner.entries.values())
         };
         let mut total = 0;
         let mut out = Vec::new();
-        for id in iter {
-            let Some(e) = inner.map.get(id) else { continue };
+        for e in iter {
             if !f.matches(e) {
                 continue;
             }
@@ -532,7 +528,7 @@ impl Store {
         let inner = self.inner.read();
         let mut rcpt: HashMap<String, MailboxCount> = HashMap::new();
         let mut proj: HashMap<String, MailboxCount> = HashMap::new();
-        for e in inner.map.values() {
+        for e in inner.entries.values() {
             let s = &e.summary;
             let mut seen: Vec<String> = s.envelope_to.iter().map(|a| a.to_lowercase()).collect();
             seen.sort();
@@ -570,13 +566,13 @@ impl Store {
     pub fn get(&self, id: &str) -> Option<(Summary, Bytes)> {
         let inner = self.inner.read();
         inner
-            .map
+            .entries
             .get(id)
             .map(|e| (e.summary.clone(), e.raw.clone()))
     }
 
     pub fn raw(&self, id: &str) -> Option<Bytes> {
-        self.inner.read().map.get(id).map(|e| e.raw.clone())
+        self.inner.read().entries.get(id).map(|e| e.raw.clone())
     }
 
     pub fn set_read(&self, id: &str, read: bool) -> Option<Summary> {
@@ -593,7 +589,7 @@ impl Store {
             let mut inner = self.inner.write();
             ids.iter()
                 .filter_map(|id| {
-                    let e = inner.map.get_mut(id)?;
+                    let e = inner.entries.get_mut(id)?;
                     if e.summary.read == read {
                         return None;
                     }
@@ -610,7 +606,7 @@ impl Store {
     }
 
     pub fn mark_all_read(&self) {
-        let ids: Vec<String> = self.inner.read().order.iter().cloned().collect();
+        let ids: Vec<String> = self.inner.read().entries.keys().cloned().collect();
         self.set_read_many(&ids, true);
     }
 
@@ -621,16 +617,10 @@ impl Store {
     pub fn delete_many(&self, ids: &[String]) -> Vec<String> {
         let removed: Vec<String> = {
             let mut inner = self.inner.write();
-            let removed: Vec<String> = ids
-                .iter()
-                .filter(|id| inner.map.remove(*id).is_some())
+            ids.iter()
+                .filter(|id| inner.entries.remove(*id).is_some())
                 .cloned()
-                .collect();
-            if !removed.is_empty() {
-                let gone: std::collections::HashSet<&String> = removed.iter().collect();
-                inner.order.retain(|x| !gone.contains(x));
-            }
-            removed
+                .collect()
         };
         if !removed.is_empty() {
             self.persist(PersistOp::Delete(removed.clone()));
@@ -645,8 +635,7 @@ impl Store {
     pub fn clear(&self) {
         {
             let mut inner = self.inner.write();
-            inner.order.clear();
-            inner.map.clear();
+            inner.entries.clear();
         }
         self.persist(PersistOp::Clear);
         metrics::STORED.set(0);
@@ -673,15 +662,10 @@ impl Store {
         let old: Vec<String> = {
             let inner = self.inner.read();
             inner
-                .order
+                .entries
                 .iter()
-                .filter(|id| {
-                    inner
-                        .map
-                        .get(*id)
-                        .is_some_and(|e| e.summary.received_at < cutoff)
-                })
-                .cloned()
+                .take_while(|(_, e)| e.summary.received_at < cutoff)
+                .map(|(id, _)| id.clone())
                 .collect()
         };
         if old.is_empty() {
@@ -691,7 +675,7 @@ impl Store {
     }
 
     pub fn count(&self) -> usize {
-        self.inner.read().order.len()
+        self.inner.read().entries.len()
     }
 
     pub fn max(&self) -> usize {
@@ -760,6 +744,27 @@ mod tests {
     }
 
     #[test]
+    fn newest_first_and_eviction_keep_arrival_order() {
+        let store = Store::new(100, None).unwrap();
+        let ids: Vec<String> = (0..300)
+            .map(|i| store.insert(env(), Bytes::from(format!("Subject: {i}\r\n\r\nx"))))
+            .collect();
+        // Ids created in a burst (same millisecond) must still sort in order.
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        let page = store.list(&Filter::default(), 0, 3);
+        assert_eq!(page.total, 100);
+        let subjects: Vec<_> = page
+            .items
+            .iter()
+            .map(|s| s.subject.clone().unwrap())
+            .collect();
+        assert_eq!(subjects, ["299", "298", "297"]);
+        // The oldest 200 were evicted.
+        assert!(store.get(&ids[199]).is_none());
+        assert!(store.get(&ids[200]).is_some());
+    }
+
+    #[test]
     fn expire_removes_only_old_messages() {
         let store = Store::new(10, None)
             .unwrap()
@@ -769,7 +774,7 @@ mod tests {
         store
             .inner
             .write()
-            .map
+            .entries
             .get_mut(&old)
             .unwrap()
             .summary
