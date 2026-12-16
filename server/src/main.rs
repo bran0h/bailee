@@ -4,6 +4,7 @@ mod http;
 mod linkcheck;
 mod mail;
 mod mailhog;
+mod mcp;
 mod metrics;
 mod relay;
 mod smtp;

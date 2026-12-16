@@ -71,6 +71,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/{id}/codes", get(codes))
         .route("/api/events", get(events))
         .merge(crate::mailhog::router())
+        .merge(crate::mcp::router())
         .fallback(static_files)
         .layer(CompressionLayer::new())
         .with_state(state)
