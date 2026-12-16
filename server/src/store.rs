@@ -85,6 +85,8 @@ pub struct Filter {
     pub since: Option<String>,
     /// Only messages received after the message with this id.
     pub after: Option<String>,
+    /// Case-insensitive substring of the raw message source.
+    pub contains: Option<String>,
 }
 
 struct Compiled {
@@ -95,6 +97,11 @@ struct Compiled {
     project: Option<String>,
     since: Option<DateTime<Utc>>,
     after: Option<String>,
+    contains: Option<Vec<u8>>,
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn lower(s: &Option<String>) -> Option<String> {
@@ -119,6 +126,7 @@ impl Filter {
             project: self.project.clone().filter(|p| !p.is_empty()),
             since: self.since.as_deref().and_then(parse_time),
             after: self.after.clone().filter(|a| !a.is_empty()),
+            contains: lower(&self.contains).map(String::into_bytes),
         }
     }
 }
@@ -165,6 +173,11 @@ impl Compiled {
                         || m.name.as_deref().unwrap_or_default().to_lowercase().contains(from.as_str())
                 });
             if !any {
+                return false;
+            }
+        }
+        if let Some(c) = &self.contains {
+            if !contains_ci(&e.raw, c) {
                 return false;
             }
         }

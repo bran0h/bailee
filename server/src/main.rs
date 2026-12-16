@@ -1,5 +1,6 @@
 mod http;
 mod mail;
+mod mailhog;
 mod metrics;
 mod smtp;
 mod store;
