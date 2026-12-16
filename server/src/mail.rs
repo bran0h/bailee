@@ -61,6 +61,8 @@ pub struct Attachment {
     pub size: usize,
     pub content_id: Option<String>,
     pub inline: bool,
+    /// An attached email (message/rfc822 or .eml) that can be opened.
+    pub is_message: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,9 +210,14 @@ pub fn body(raw: &[u8]) -> Body {
             let inline = p
                 .content_disposition()
                 .is_some_and(|d| d.ctype().eq_ignore_ascii_case("inline"));
+            let filename = p.attachment_name().map(str::to_owned);
+            let is_message = p.message().is_some()
+                || content_type.eq_ignore_ascii_case("message/rfc822")
+                || filename.as_deref().is_some_and(|f| f.to_ascii_lowercase().ends_with(".eml"));
             Attachment {
                 index,
-                filename: p.attachment_name().map(str::to_owned),
+                is_message,
+                filename,
                 content_type,
                 size: p.contents().len(),
                 content_id: p.content_id().map(|c| c.trim_matches(['<', '>']).to_owned()),

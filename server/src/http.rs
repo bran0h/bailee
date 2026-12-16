@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/{id}/raw", get(raw))
         .route("/api/messages/{id}/html", get(html))
         .route("/api/messages/{id}/attachments/{index}", get(attachment))
+        .route("/api/messages/{id}/attachments/{index}/open", post(open_attached))
         .route("/api/messages/{id}/cid/{cid}", get(by_cid))
         .route("/api/messages/{id}/links", get(links))
         .route("/api/messages/{id}/check-links", post(check_links))
@@ -296,16 +297,39 @@ async fn raw(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<
 const HTML_CSP: &str = "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; \
 img-src * data: blob:; style-src * 'unsafe-inline'; font-src * data:; media-src * data:";
 
-async fn html(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+#[derive(Deserialize)]
+struct HtmlQuery {
+    /// `dark` simulates a mail client's dark mode.
+    theme: Option<String>,
+    /// Return the untouched HTML as text (for client-side checks).
+    source: Option<String>,
+}
+
+/// Approximates dark mode in clients that invert colors of emails that
+/// don't provide their own dark styles (e.g. Gmail apps, Outlook).
+const FORCED_DARK: &str = "<style data-bailee>html{filter:invert(1) hue-rotate(180deg);background:#fff}\
+img,picture,video,[style*=\"background-image\"]{filter:invert(1) hue-rotate(180deg)}</style>";
+
+async fn html(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<HtmlQuery>) -> ApiResult<Response> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let msg = mail::parse(&raw).ok_or_else(not_found)?;
     let body = msg.body_html(0).ok_or_else(not_found)?;
 
+    if q.source.as_deref().is_some_and(|v| v == "1" || v == "true") {
+        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body.into_owned()).into_response());
+    }
+
     let body = body.replace("cid:", &format!("/api/messages/{id}/cid/"));
-    let base = "<base target=\"_blank\">";
-    let doc = match find_ci(&body, "<head") .and_then(|i| body[i..].find('>').map(|j| i + j + 1)) {
-        Some(pos) => format!("{}{}{}", &body[..pos], base, &body[pos..]),
-        None => format!("<!DOCTYPE html><meta charset=\"utf-8\">{base}{body}"),
+    let mut inject = String::from("<base target=\"_blank\">");
+    if q.theme.as_deref() == Some("dark") {
+        inject.push_str("<meta name=\"color-scheme\" content=\"dark\">");
+        if find_ci(&body, "prefers-color-scheme").is_none() {
+            inject.push_str(FORCED_DARK);
+        }
+    }
+    let doc = match find_ci(&body, "<head").and_then(|i| body[i..].find('>').map(|j| i + j + 1)) {
+        Some(pos) => format!("{}{}{}", &body[..pos], inject, &body[pos..]),
+        None => format!("<!DOCTYPE html><meta charset=\"utf-8\">{inject}{body}"),
     };
 
     let mut res = Response::new(Body::from(doc));
@@ -354,6 +378,25 @@ async fn attachment(State(s): State<AppState>, Path((id, index)): Path<(String, 
     let msg = mail::parse(&raw).ok_or_else(not_found)?;
     let part = msg.attachments().nth(index).ok_or_else(not_found)?;
     Ok(part_response(part, true))
+}
+
+/// Import an attached email as a message of its own and return its id.
+async fn open_attached(State(s): State<AppState>, Path((id, index)): Path<(String, usize)>) -> ApiResult<Json<serde_json::Value>> {
+    let (parent, raw) = s.store.get(&id).ok_or_else(not_found)?;
+    let msg = mail::parse(&raw).ok_or_else(not_found)?;
+    let part = msg.attachments().nth(index).ok_or_else(not_found)?;
+    let inner = bytes::Bytes::copy_from_slice(part.contents());
+    let nested = mail::parse(&inner)
+        .filter(|m| !m.headers().is_empty())
+        .ok_or((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": "attachment is not an email" }))))?;
+    let env = crate::store::Envelope {
+        from: mail::mailboxes(nested.from()).first().and_then(|m| m.address.clone()).unwrap_or_default(),
+        to: mail::mailboxes(nested.to()).into_iter().filter_map(|m| m.address).collect(),
+        helo: format!("attachment of {}", parent.id),
+    };
+    drop(nested);
+    let new_id = s.store.insert(env, inner);
+    Ok(Json(json!({ "id": new_id })))
 }
 
 async fn by_cid(State(s): State<AppState>, Path((id, cid)): Path<(String, String)>) -> ApiResult<Response> {
