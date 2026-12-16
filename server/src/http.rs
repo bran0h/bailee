@@ -273,15 +273,14 @@ async fn clear(State(s): State<AppState>) -> StatusCode {
 
 #[derive(Deserialize)]
 struct RawQuery {
-    #[serde(default)]
-    download: bool,
+    download: Option<String>,
 }
 
 async fn raw(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<RawQuery>) -> ApiResult<Response> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let mut res = Response::new(Body::from(raw));
     let h = res.headers_mut();
-    if q.download {
+    if q.download.as_deref().is_some_and(|v| v == "1" || v == "true") {
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("message/rfc822"));
         if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{id}.eml\"")) {
             h.insert(header::CONTENT_DISPOSITION, v);
