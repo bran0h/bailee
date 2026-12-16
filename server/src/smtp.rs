@@ -1,15 +1,18 @@
 //! A small, permissive SMTP server (RFC 5321 subset) that accepts everything
-//! and hands each message to the store. No TLS, any AUTH succeeds.
+//! and hands each message to the store. Any AUTH succeeds. TLS is optional:
+//! STARTTLS on the plain port and/or a separate implicit-TLS port.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpListener,
     time::timeout,
 };
 use tracing::{debug, info, warn};
+
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
     metrics,
@@ -19,15 +22,26 @@ use crate::{
 const MAX_LINE: usize = 4096;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_RECIPIENTS: usize = 1000;
+const TLS_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Config {
     pub hostname: String,
     pub max_size: usize,
+    /// Offer STARTTLS on the plain port.
+    pub starttls: Option<TlsAcceptor>,
+    /// Refuse AUTH, MAIL and RCPT until the connection is encrypted.
+    pub require_tls: bool,
 }
 
-pub async fn serve(listener: TcpListener, store: Arc<Store>, cfg: Config) {
-    let cfg = Arc::new(cfg);
+/// Plain listener: clients connect unencrypted and may upgrade with STARTTLS.
+/// With `implicit_tls`, every connection starts with a TLS handshake (SMTPS).
+pub async fn serve(
+    listener: TcpListener,
+    store: Arc<Store>,
+    cfg: Arc<Config>,
+    implicit_tls: Option<TlsAcceptor>,
+) {
     loop {
         match listener.accept().await {
             Ok((sock, peer)) => {
@@ -35,8 +49,19 @@ pub async fn serve(listener: TcpListener, store: Arc<Store>, cfg: Config) {
                 metrics::SMTP_SESSIONS.inc();
                 let store = store.clone();
                 let cfg = cfg.clone();
+                let implicit = implicit_tls.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle(sock, peer, store, cfg).await {
+                    let result = match implicit {
+                        Some(acceptor) => match timeout(TLS_TIMEOUT, acceptor.accept(sock)).await {
+                            Ok(Ok(tls)) => {
+                                session(tls, peer, &store, &cfg, true, true).await.map(drop)
+                            }
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => Err(std::io::Error::other("TLS handshake timed out")),
+                        },
+                        None => handle_plain(sock, peer, &store, &cfg).await,
+                    };
+                    if let Err(e) = result {
                         debug!(%peer, "smtp session ended: {e}");
                     }
                 });
@@ -116,18 +141,47 @@ fn parse_path(arg: &str) -> Option<String> {
     }
 }
 
-async fn handle(
-    sock: TcpStream,
+async fn handle_plain(
+    sock: tokio::net::TcpStream,
     peer: SocketAddr,
-    store: Arc<Store>,
-    cfg: Arc<Config>,
+    store: &Store,
+    cfg: &Config,
 ) -> std::io::Result<()> {
-    let (rd, mut wr) = sock.into_split();
-    let mut rd = BufReader::with_capacity(64 * 1024, rd);
-    let host = &cfg.hostname;
+    let Some(sock) = session(sock, peer, store, cfg, false, true).await? else {
+        return Ok(());
+    };
+    // The client asked for STARTTLS and got 220: switch to TLS and start over.
+    let acceptor = cfg
+        .starttls
+        .clone()
+        .expect("STARTTLS only offered with TLS");
+    let tls = timeout(TLS_TIMEOUT, acceptor.accept(sock))
+        .await
+        .map_err(|_| std::io::Error::other("TLS handshake timed out"))??;
+    session(tls, peer, store, cfg, true, false).await.map(drop)
+}
 
-    wr.write_all(format!("220 {host} ESMTP bailee ready\r\n").as_bytes())
-        .await?;
+/// Run one SMTP conversation. Returns the stream when the client issued
+/// STARTTLS, so the caller can upgrade it and run a new session over TLS.
+async fn session<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    peer: SocketAddr,
+    store: &Store,
+    cfg: &Config,
+    tls: bool,
+    greet: bool,
+) -> std::io::Result<Option<S>> {
+    let mut rd = BufReader::with_capacity(64 * 1024, stream);
+    let host = &cfg.hostname;
+    let offer_starttls = !tls && cfg.starttls.is_some();
+    let need_tls = cfg.require_tls && !tls;
+
+    // After STARTTLS the client sends EHLO again without waiting for a banner.
+    if greet {
+        rd.get_mut()
+            .write_all(format!("220 {host} ESMTP bailee ready\r\n").as_bytes())
+            .await?;
+    }
 
     let mut helo = String::new();
     let mut from: Option<String> = None;
@@ -136,9 +190,11 @@ async fn handle(
 
     loop {
         let raw = match read_line(&mut rd, &mut line, MAX_LINE).await? {
-            Line::Eof => return Ok(()),
+            Line::Eof => return Ok(None),
             Line::TooLong => {
-                wr.write_all(b"500 5.5.2 Line too long\r\n").await?;
+                rd.get_mut()
+                    .write_all(b"500 5.5.2 Line too long\r\n")
+                    .await?;
                 continue;
             }
             Line::Data(d) => d,
@@ -156,16 +212,28 @@ async fn handle(
                 from = None;
                 rcpts.clear();
                 let reply = format!(
-                    "250-{host} greets {arg}\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250-ENHANCEDSTATUSCODES\r\n250-SIZE {}\r\n250-AUTH PLAIN LOGIN CRAM-MD5\r\n250 HELP\r\n",
-                    cfg.max_size
+                    "250-{host} greets {arg}\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250-ENHANCEDSTATUSCODES\r\n250-SIZE {}\r\n{}250-AUTH PLAIN LOGIN CRAM-MD5\r\n250 HELP\r\n",
+                    cfg.max_size,
+                    if offer_starttls {
+                        "250-STARTTLS\r\n"
+                    } else {
+                        ""
+                    },
                 );
-                wr.write_all(reply.as_bytes()).await?;
+                rd.get_mut().write_all(reply.as_bytes()).await?;
             }
             "HELO" => {
                 helo = arg.to_owned();
                 from = None;
                 rcpts.clear();
-                wr.write_all(format!("250 {host}\r\n").as_bytes()).await?;
+                rd.get_mut()
+                    .write_all(format!("250 {host}\r\n").as_bytes())
+                    .await?;
+            }
+            "AUTH" | "MAIL" | "RCPT" if need_tls => {
+                rd.get_mut()
+                    .write_all(b"530 5.7.0 Must issue a STARTTLS command first\r\n")
+                    .await?;
             }
             "AUTH" => {
                 let mut parts = arg.split_whitespace();
@@ -174,41 +242,45 @@ async fn handle(
                 let ok = match mech.as_str() {
                     "PLAIN" => {
                         if initial.is_none() {
-                            wr.write_all(b"334 \r\n").await?;
+                            rd.get_mut().write_all(b"334 \r\n").await?;
                             if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
-                                return Ok(());
+                                return Ok(None);
                             }
                         }
                         true
                     }
                     "LOGIN" => {
                         if initial.is_none() {
-                            wr.write_all(b"334 VXNlcm5hbWU6\r\n").await?;
+                            rd.get_mut().write_all(b"334 VXNlcm5hbWU6\r\n").await?;
                             if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
-                                return Ok(());
+                                return Ok(None);
                             }
                         }
-                        wr.write_all(b"334 UGFzc3dvcmQ6\r\n").await?;
+                        rd.get_mut().write_all(b"334 UGFzc3dvcmQ6\r\n").await?;
                         if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
-                            return Ok(());
+                            return Ok(None);
                         }
                         true
                     }
                     "CRAM-MD5" => {
                         // base64("<bailee@localhost>")
-                        wr.write_all(b"334 PGJhaWxlZUBsb2NhbGhvc3Q+\r\n").await?;
+                        rd.get_mut()
+                            .write_all(b"334 PGJhaWxlZUBsb2NhbGhvc3Q+\r\n")
+                            .await?;
                         if matches!(read_line(&mut rd, &mut line, MAX_LINE).await?, Line::Eof) {
-                            return Ok(());
+                            return Ok(None);
                         }
                         true
                     }
                     _ => false,
                 };
                 if ok {
-                    wr.write_all(b"235 2.7.0 Authentication successful\r\n")
+                    rd.get_mut()
+                        .write_all(b"235 2.7.0 Authentication successful\r\n")
                         .await?;
                 } else {
-                    wr.write_all(b"504 5.5.4 Unrecognized authentication type\r\n")
+                    rd.get_mut()
+                        .write_all(b"504 5.5.4 Unrecognized authentication type\r\n")
                         .await?;
                 }
             }
@@ -216,26 +288,32 @@ async fn handle(
                 Some(addr) => {
                     from = Some(addr);
                     rcpts.clear();
-                    wr.write_all(b"250 2.1.0 Ok\r\n").await?;
+                    rd.get_mut().write_all(b"250 2.1.0 Ok\r\n").await?;
                 }
                 None => {
-                    wr.write_all(b"501 5.5.4 Syntax: MAIL FROM:<address>\r\n")
+                    rd.get_mut()
+                        .write_all(b"501 5.5.4 Syntax: MAIL FROM:<address>\r\n")
                         .await?
                 }
             },
             "RCPT" => {
                 if from.is_none() {
-                    wr.write_all(b"503 5.5.1 Need MAIL command\r\n").await?;
+                    rd.get_mut()
+                        .write_all(b"503 5.5.1 Need MAIL command\r\n")
+                        .await?;
                 } else if rcpts.len() >= MAX_RECIPIENTS {
-                    wr.write_all(b"452 4.5.3 Too many recipients\r\n").await?;
+                    rd.get_mut()
+                        .write_all(b"452 4.5.3 Too many recipients\r\n")
+                        .await?;
                 } else {
                     match parse_path(arg) {
                         Some(addr) => {
                             rcpts.push(addr);
-                            wr.write_all(b"250 2.1.5 Ok\r\n").await?;
+                            rd.get_mut().write_all(b"250 2.1.5 Ok\r\n").await?;
                         }
                         None => {
-                            wr.write_all(b"501 5.5.4 Syntax: RCPT TO:<address>\r\n")
+                            rd.get_mut()
+                                .write_all(b"501 5.5.4 Syntax: RCPT TO:<address>\r\n")
                                 .await?
                         }
                     }
@@ -243,16 +321,21 @@ async fn handle(
             }
             "DATA" => {
                 if from.is_none() || rcpts.is_empty() {
-                    wr.write_all(b"503 5.5.1 Need RCPT command\r\n").await?;
+                    rd.get_mut()
+                        .write_all(b"503 5.5.1 Need RCPT command\r\n")
+                        .await?;
                     continue;
                 }
-                wr.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                rd.get_mut()
+                    .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
                     .await?;
                 match read_data(&mut rd, &mut line, cfg.max_size).await? {
-                    None => return Ok(()),
+                    None => return Ok(None),
                     Some(Err(())) => {
                         metrics::REJECTED.inc();
-                        wr.write_all(b"552 5.3.4 Message too big\r\n").await?;
+                        rd.get_mut()
+                            .write_all(b"552 5.3.4 Message too big\r\n")
+                            .await?;
                     }
                     Some(Ok(data)) => {
                         let env_from = from.take().unwrap_or_default();
@@ -266,8 +349,9 @@ async fn handle(
                             helo: helo.clone(),
                         };
                         let id = store.insert(env, data);
-                        info!(%peer, %id, from = %env_from, size, "message received");
-                        wr.write_all(format!("250 2.0.0 Ok: queued as {id}\r\n").as_bytes())
+                        info!(%peer, %id, from = %env_from, size, tls, "message received");
+                        rd.get_mut()
+                            .write_all(format!("250 2.0.0 Ok: queued as {id}\r\n").as_bytes())
                             .await?;
                     }
                 }
@@ -277,25 +361,52 @@ async fn handle(
             "RSET" => {
                 from = None;
                 rcpts.clear();
-                wr.write_all(b"250 2.0.0 Ok\r\n").await?;
+                rd.get_mut().write_all(b"250 2.0.0 Ok\r\n").await?;
             }
-            "NOOP" => wr.write_all(b"250 2.0.0 Ok\r\n").await?,
+            "NOOP" => rd.get_mut().write_all(b"250 2.0.0 Ok\r\n").await?,
             "VRFY" => {
-                wr.write_all(b"252 2.1.5 Cannot VRFY user, but will accept message\r\n")
+                rd.get_mut()
+                    .write_all(b"252 2.1.5 Cannot VRFY user, but will accept message\r\n")
                     .await?
             }
             "HELP" => {
-                wr.write_all(b"214 2.0.0 bailee: a fake SMTP server for development\r\n")
+                rd.get_mut()
+                    .write_all(b"214 2.0.0 bailee: a fake SMTP server for development\r\n")
                     .await?
             }
-            "STARTTLS" => wr.write_all(b"454 4.7.0 TLS not available\r\n").await?,
+            "STARTTLS" if offer_starttls => {
+                if !rd.buffer().is_empty() {
+                    // Commands pipelined after STARTTLS could be injected in
+                    // plaintext (CVE-2011-0411 style); refuse the session.
+                    rd.get_mut()
+                        .write_all(b"501 5.5.1 No commands may follow STARTTLS\r\n")
+                        .await?;
+                    return Ok(None);
+                }
+                rd.get_mut()
+                    .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+                    .await?;
+                return Ok(Some(rd.into_inner()));
+            }
+            "STARTTLS" if tls => {
+                rd.get_mut()
+                    .write_all(b"503 5.5.1 TLS already active\r\n")
+                    .await?
+            }
+            "STARTTLS" => {
+                rd.get_mut()
+                    .write_all(b"454 4.7.0 TLS not available\r\n")
+                    .await?
+            }
             "QUIT" => {
-                wr.write_all(b"221 2.0.0 Bye\r\n").await?;
-                return Ok(());
+                rd.get_mut().write_all(b"221 2.0.0 Bye\r\n").await?;
+                rd.get_mut().shutdown().await.ok();
+                return Ok(None);
             }
             "" => {}
             _ => {
-                wr.write_all(b"502 5.5.2 Command not recognized\r\n")
+                rd.get_mut()
+                    .write_all(b"502 5.5.2 Command not recognized\r\n")
                     .await?
             }
         }

@@ -9,6 +9,7 @@ mod metrics;
 mod relay;
 mod smtp;
 mod store;
+mod tls;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -62,6 +63,29 @@ struct Args {
     /// Protect the web UI and API with HTTP basic auth, as user:password
     #[arg(long, env = "BAILEE_UI_AUTH")]
     ui_auth: Option<String>,
+
+    /// Offer STARTTLS on the SMTP port. Off by default: clients such as
+    /// nodemailer upgrade automatically and then reject a self-signed certificate.
+    #[arg(long, env = "BAILEE_SMTP_TLS")]
+    smtp_tls: bool,
+
+    /// Reject AUTH, MAIL and RCPT on the SMTP port until the client uses STARTTLS
+    /// (implies --smtp-tls)
+    #[arg(long, env = "BAILEE_SMTP_REQUIRE_TLS")]
+    smtp_require_tls: bool,
+
+    /// Also listen for implicit-TLS SMTP (SMTPS, like port 465), e.g. 0.0.0.0:1465
+    #[arg(long, env = "BAILEE_SMTPS")]
+    smtps: Option<String>,
+
+    /// TLS certificate chain (PEM) for STARTTLS and SMTPS. Without it, a
+    /// self-signed certificate is generated at startup.
+    #[arg(long, env = "BAILEE_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// Private key (PEM) for --tls-cert
+    #[arg(long, env = "BAILEE_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 
     /// Hostname announced in the SMTP greeting
     #[arg(long, env = "BAILEE_HOSTNAME", default_value = "bailee")]
@@ -117,9 +141,56 @@ async fn main() -> std::io::Result<()> {
         info!("relay {} → {}", r.name, r.host);
     }
 
+    let starttls = args.smtp_tls || args.smtp_require_tls;
+    let tls = if starttls || args.smtps.is_some() {
+        let tls = tls::load(
+            args.tls_cert.as_deref(),
+            args.tls_key.as_deref(),
+            &args.hostname,
+        )?;
+        if tls.self_signed {
+            info!(
+                "using a self-signed TLS certificate (download it from /api/smtp/certificate.pem)"
+            );
+        }
+        Some(tls)
+    } else {
+        None
+    };
+    let smtp_cfg = Arc::new(smtp::Config {
+        hostname: args.hostname,
+        max_size: args.max_size_mb * 1024 * 1024,
+        starttls: tls
+            .as_ref()
+            .filter(|_| starttls)
+            .map(|t| t.acceptor.clone()),
+        require_tls: args.smtp_require_tls,
+    });
+
     let smtp_listener = TcpListener::bind(&args.smtp).await?;
     let http_listener = TcpListener::bind(&args.http).await?;
-    info!("SMTP listening on {}", smtp_listener.local_addr()?);
+    info!(
+        "SMTP listening on {}{}",
+        smtp_listener.local_addr()?,
+        match (starttls, args.smtp_require_tls) {
+            (_, true) => " (STARTTLS required)",
+            (true, _) => " (STARTTLS available)",
+            _ => "",
+        }
+    );
+    if let (Some(addr), Some(tls)) = (&args.smtps, &tls) {
+        let listener = TcpListener::bind(addr).await?;
+        info!(
+            "SMTPS (implicit TLS) listening on {}",
+            listener.local_addr()?
+        );
+        tokio::spawn(smtp::serve(
+            listener,
+            store.clone(),
+            smtp_cfg.clone(),
+            Some(tls.acceptor.clone()),
+        ));
+    }
     info!("Web UI on http://{}", http_listener.local_addr()?);
     if !http::ui_embedded() {
         warn!(
@@ -127,19 +198,15 @@ async fn main() -> std::io::Result<()> {
         );
     }
 
-    tokio::spawn(smtp::serve(
-        smtp_listener,
-        store.clone(),
-        smtp::Config {
-            hostname: args.hostname,
-            max_size: args.max_size_mb * 1024 * 1024,
-        },
-    ));
+    tokio::spawn(smtp::serve(smtp_listener, store.clone(), smtp_cfg, None));
 
     let app = http::router(http::AppState {
         store,
         relays,
         smtp_addr: args.smtp,
+        smtps_addr: args.smtps,
+        starttls,
+        tls_cert_pem: tls.map(|t| Arc::<str>::from(t.cert_pem)),
     })
     .layer(axum::middleware::from_fn_with_state(
         auth.clone(),

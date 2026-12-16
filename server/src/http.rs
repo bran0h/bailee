@@ -40,11 +40,15 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub relays: Arc<crate::relay::Relays>,
     pub smtp_addr: String,
+    pub smtps_addr: Option<String>,
+    pub starttls: bool,
+    pub tls_cert_pem: Option<Arc<str>>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/info", get(info))
+        .route("/api/smtp/certificate.pem", get(certificate))
         .route("/metrics", get(prometheus))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/messages", get(list).delete(clear))
@@ -88,12 +92,25 @@ async fn info(State(s): State<AppState>) -> Json<serde_json::Value> {
         "name": "bailee",
         "version": env!("CARGO_PKG_VERSION"),
         "smtp": s.smtp_addr,
+        "smtps": s.smtps_addr,
+        "starttls": s.starttls,
         "messages": s.store.count(),
         "max_messages": s.store.max(),
         "persistent": s.store.persistent(),
         "max_age_seconds": s.store.max_age().map(|d| d.as_secs()),
         "relays": s.relays.list(),
     }))
+}
+
+async fn certificate(State(s): State<AppState>) -> Response {
+    match s.tls_cert_pem {
+        Some(pem) => (
+            [(header::CONTENT_TYPE, "application/x-pem-file")],
+            pem.to_string(),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "TLS is not enabled").into_response(),
+    }
 }
 
 async fn prometheus() -> impl IntoResponse {

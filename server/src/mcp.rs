@@ -418,6 +418,8 @@ async fn call(s: &AppState, name: &str, args: &Map<String, Value>) -> Result<Val
     match name {
         "get_server_info" => Ok(json!({
             "smtp": s.smtp_addr,
+            "smtps": s.smtps_addr,
+            "starttls": s.starttls,
             "messages": s.store.count(),
             "max_messages": s.store.max(),
             "persistent": s.store.persistent(),
@@ -564,6 +566,9 @@ mod tests {
             store: Arc::new(Store::new(100, None).unwrap()),
             relays: Arc::new(Relays::load(None, &[], false).unwrap()),
             smtp_addr: "127.0.0.1:1025".into(),
+            smtps_addr: None,
+            starttls: false,
+            tls_cert_pem: None,
         }
     }
 
