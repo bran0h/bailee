@@ -1,0 +1,12 @@
+[package]
+name = "bailee-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Load generator for comparing SMTP mail catchers (bailee, MailHog)"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+codegen-units = 1
