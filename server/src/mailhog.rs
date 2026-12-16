@@ -1,14 +1,14 @@
 //! MailHog-compatible API (`/api/v1`, `/api/v2`), so existing test suites and
 //! client libraries written for MailHog work against bailee unchanged.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use bytes::Bytes;
@@ -30,41 +30,42 @@ pub struct MhPath {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct MhContent {
+pub struct MhContent<'a> {
     headers: BTreeMap<String, Vec<String>>,
-    body: String,
+    /// Borrowed from the stored message when it is valid UTF-8 (the usual case).
+    body: Cow<'a, str>,
     size: usize,
     #[serde(rename = "MIME")]
-    mime: Option<MhMime>,
+    mime: Option<MhMime<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct MhMime {
-    parts: Vec<MhContent>,
+pub struct MhMime<'a> {
+    parts: Vec<MhContent<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct MhRaw {
-    from: String,
-    to: Vec<String>,
-    data: String,
-    helo: String,
+pub struct MhRaw<'a> {
+    from: &'a str,
+    to: &'a [String],
+    data: Cow<'a, str>,
+    helo: &'a str,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct MhMessage {
+pub struct MhMessage<'a> {
     #[serde(rename = "ID")]
-    id: String,
+    id: &'a str,
     from: MhPath,
     to: Vec<MhPath>,
-    content: MhContent,
+    content: MhContent<'a>,
     created: String,
     #[serde(rename = "MIME")]
-    mime: Option<MhMime>,
-    raw: MhRaw,
+    mime: Option<MhMime<'a>>,
+    raw: MhRaw<'a>,
 }
 
 fn path(addr: &str) -> MhPath {
@@ -177,7 +178,7 @@ fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     parts
 }
 
-fn content(raw: &[u8], depth: usize) -> MhContent {
+fn content(raw: &[u8], depth: usize) -> MhContent<'_> {
     let (head, body) = split_head_body(raw);
     let headers = parse_headers(head);
     let mime = (depth < 8)
@@ -191,17 +192,17 @@ fn content(raw: &[u8], depth: usize) -> MhContent {
         });
     MhContent {
         headers,
-        body: String::from_utf8_lossy(body).into_owned(),
+        body: String::from_utf8_lossy(body),
         size: raw.len(),
         mime,
     }
 }
 
-pub fn message(s: &Summary, raw: &Bytes) -> MhMessage {
+pub fn message<'a>(s: &'a Summary, raw: &'a Bytes) -> MhMessage<'a> {
     let mut c = content(raw, 0);
     let mime = c.mime.take();
     MhMessage {
-        id: s.id.clone(),
+        id: &s.id,
         from: path(&s.envelope_from),
         to: s.envelope_to.iter().map(|a| path(a)).collect(),
         content: c,
@@ -210,10 +211,10 @@ pub fn message(s: &Summary, raw: &Bytes) -> MhMessage {
             .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         mime,
         raw: MhRaw {
-            from: s.envelope_from.clone(),
-            to: s.envelope_to.clone(),
-            data: String::from_utf8_lossy(raw).into_owned(),
-            helo: s.helo.clone(),
+            from: &s.envelope_from,
+            to: &s.envelope_to,
+            data: String::from_utf8_lossy(raw),
+            helo: &s.helo,
         },
     }
 }
@@ -242,18 +243,29 @@ struct V2Paging {
 }
 
 #[derive(Serialize)]
-struct V2Page {
+struct V2Page<'a> {
     total: usize,
     count: usize,
     start: usize,
-    items: Vec<MhMessage>,
+    items: Vec<MhMessage<'a>>,
 }
 
-fn page(state: &AppState, f: &Filter, p: &V2Paging) -> Json<V2Page> {
+/// Serialize while the borrowed message views are alive.
+fn json<T: Serialize>(value: &T) -> Response {
+    match serde_json::to_vec(value) {
+        Ok(body) => Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap_or_default(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn page(state: &AppState, f: &Filter, p: &V2Paging) -> Response {
     let limit = p.limit.unwrap_or(50).clamp(1, 5000);
     let (total, rows) = state.store.slice_with_raw(f, p.start, limit, true);
     let items: Vec<MhMessage> = rows.iter().map(|(s, r)| message(s, r)).collect();
-    Json(V2Page {
+    json(&V2Page {
         total,
         count: items.len(),
         start: p.start,
@@ -261,7 +273,7 @@ fn page(state: &AppState, f: &Filter, p: &V2Paging) -> Json<V2Page> {
     })
 }
 
-async fn v2_list(State(s): State<AppState>, Query(p): Query<V2Paging>) -> Json<V2Page> {
+async fn v2_list(State(s): State<AppState>, Query(p): Query<V2Paging>) -> Response {
     page(&s, &Filter::default(), &p)
 }
 
@@ -275,7 +287,7 @@ async fn v2_search(
     State(s): State<AppState>,
     Query(q): Query<Search>,
     Query(p): Query<V2Paging>,
-) -> Result<Json<V2Page>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let f = match q.kind.as_str() {
         "from" => Filter {
             from: Some(q.query),
@@ -294,19 +306,16 @@ async fn v2_search(
     Ok(page(&s, &f, &p))
 }
 
-async fn v1_list(State(s): State<AppState>) -> Json<Vec<MhMessage>> {
+async fn v1_list(State(s): State<AppState>) -> Response {
     let (_, rows) = s
         .store
         .slice_with_raw(&Filter::default(), 0, usize::MAX, true);
-    Json(rows.iter().map(|(s, r)| message(s, r)).collect())
+    json(&rows.iter().map(|(s, r)| message(s, r)).collect::<Vec<_>>())
 }
 
-async fn v1_get(
-    State(s): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<MhMessage>, StatusCode> {
+async fn v1_get(State(s): State<AppState>, Path(id): Path<String>) -> Result<Response, StatusCode> {
     let (sum, raw) = s.store.get(&id).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(message(&sum, &raw)))
+    Ok(json(&message(&sum, &raw)))
 }
 
 async fn v1_delete(State(s): State<AppState>, Path(id): Path<String>) -> StatusCode {
