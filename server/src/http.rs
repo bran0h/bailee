@@ -47,11 +47,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/bulk", post(bulk))
         .route("/api/mailboxes", get(mailboxes))
         .route("/api/messages/latest", get(latest))
-        .route("/api/messages/{id}", get(detail).delete(delete_one).patch(update))
+        .route(
+            "/api/messages/{id}",
+            get(detail).delete(delete_one).patch(update),
+        )
         .route("/api/messages/{id}/raw", get(raw))
         .route("/api/messages/{id}/html", get(html))
         .route("/api/messages/{id}/attachments/{index}", get(attachment))
-        .route("/api/messages/{id}/attachments/{index}/open", post(open_attached))
+        .route(
+            "/api/messages/{id}/attachments/{index}/open",
+            post(open_attached),
+        )
         .route("/api/messages/{id}/cid/{cid}", get(by_cid))
         .route("/api/messages/{id}/links", get(links))
         .route("/api/messages/{id}/check-links", post(check_links))
@@ -84,7 +90,10 @@ async fn info(State(s): State<AppState>) -> Json<serde_json::Value> {
 }
 
 async fn prometheus() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], metrics::render())
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        metrics::render(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -94,7 +103,11 @@ struct Paging {
     limit: Option<usize>,
 }
 
-async fn list(State(s): State<AppState>, Query(f): Query<Filter>, Query(q): Query<Paging>) -> Json<serde_json::Value> {
+async fn list(
+    State(s): State<AppState>,
+    Query(f): Query<Filter>,
+    Query(q): Query<Paging>,
+) -> Json<serde_json::Value> {
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let page = s.store.list(&f, q.offset, limit);
     Json(json!({
@@ -105,7 +118,10 @@ async fn list(State(s): State<AppState>, Query(f): Query<Filter>, Query(q): Quer
     }))
 }
 
-async fn detail(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+async fn detail(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
     let (summary, raw) = s.store.get(&id).ok_or_else(not_found)?;
     detail_json(summary, raw).await
 }
@@ -113,9 +129,16 @@ async fn detail(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<
 async fn detail_json(summary: Summary, raw: bytes::Bytes) -> ApiResult<Json<serde_json::Value>> {
     let body = tokio::task::spawn_blocking(move || mail::body(&raw))
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "parse failed" }))))?;
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "parse failed" })),
+            )
+        })?;
     let mut v = serde_json::to_value(summary).unwrap_or_default();
-    if let (Some(obj), Ok(serde_json::Value::Object(b))) = (v.as_object_mut(), serde_json::to_value(body)) {
+    if let (Some(obj), Ok(serde_json::Value::Object(b))) =
+        (v.as_object_mut(), serde_json::to_value(body))
+    {
         obj.extend(b);
     }
     Ok(Json(v))
@@ -124,7 +147,10 @@ async fn detail_json(summary: Summary, raw: bytes::Bytes) -> ApiResult<Json<serd
 /// Parse "5s", "500ms", "2m" or a plain number of seconds.
 fn parse_wait(s: &str) -> Option<Duration> {
     let s = s.trim();
-    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len()));
+    let (num, unit) = s.split_at(
+        s.find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(s.len()),
+    );
     let n: f64 = num.parse().ok()?;
     let secs = match unit {
         "" | "s" => n,
@@ -142,9 +168,16 @@ struct Wait {
 
 /// Newest message matching the filter. With `wait`, blocks until one
 /// arrives (up to 120 s), so tests don't need to sleep-and-poll.
-async fn latest(State(s): State<AppState>, Query(f): Query<Filter>, Query(w): Query<Wait>) -> ApiResult<Json<serde_json::Value>> {
+async fn latest(
+    State(s): State<AppState>,
+    Query(f): Query<Filter>,
+    Query(w): Query<Wait>,
+) -> ApiResult<Json<serde_json::Value>> {
     let wait = match w.wait.as_deref() {
-        Some(v) => parse_wait(v).ok_or((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid wait, use e.g. 10s or 500ms" }))))?,
+        Some(v) => parse_wait(v).ok_or((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid wait, use e.g. 10s or 500ms" })),
+        ))?,
         None => Duration::ZERO,
     };
     // Subscribe before the first lookup so nothing slips through in between.
@@ -159,7 +192,10 @@ async fn latest(State(s): State<AppState>, Query(f): Query<Filter>, Query(w): Qu
                 Ok(Ok(Event::Created { .. })) | Ok(Err(RecvError::Lagged(_))) => break,
                 Ok(Ok(_)) => continue,
                 Ok(Err(RecvError::Closed)) | Err(_) => {
-                    return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "no matching message" }))));
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": "no matching message" })),
+                    ));
                 }
             }
         }
@@ -168,16 +204,25 @@ async fn latest(State(s): State<AppState>, Query(f): Query<Filter>, Query(w): Qu
 
 fn bodies(raw: &[u8]) -> Option<(Option<String>, Option<String>)> {
     let msg = mail::parse(raw)?;
-    Some((msg.body_html(0).map(|h| h.into_owned()), msg.body_text(0).map(|t| t.into_owned())))
+    Some((
+        msg.body_html(0).map(|h| h.into_owned()),
+        msg.body_text(0).map(|t| t.into_owned()),
+    ))
 }
 
-async fn links(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Vec<extract::Resource>>> {
+async fn links(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<extract::Resource>>> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let (html, text) = bodies(&raw).unwrap_or_default();
     Ok(Json(extract::resources(html.as_deref(), text.as_deref())))
 }
 
-async fn check_links(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Vec<crate::linkcheck::Checked>>> {
+async fn check_links(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<crate::linkcheck::Checked>>> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let (html, text) = bodies(&raw).unwrap_or_default();
     let resources = extract::resources(html.as_deref(), text.as_deref());
@@ -189,12 +234,23 @@ struct CodeQuery {
     pattern: Option<String>,
 }
 
-async fn codes(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<CodeQuery>) -> ApiResult<Json<serde_json::Value>> {
+async fn codes(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<CodeQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let (_, text) = bodies(&raw).unwrap_or_default();
     let found = extract::matches(text.as_deref().unwrap_or_default(), q.pattern.as_deref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("invalid pattern: {e}") }))))?;
-    Ok(Json(json!({ "first": found.first().map(|m| &m.whole), "matches": found })))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid pattern: {e}") })),
+            )
+        })?;
+    Ok(Json(
+        json!({ "first": found.first().map(|m| &m.whole), "matches": found }),
+    ))
 }
 
 async fn relays(State(s): State<AppState>) -> Json<Vec<crate::relay::RelayInfo>> {
@@ -208,14 +264,35 @@ struct ReleaseReq {
     to: Vec<String>,
 }
 
-async fn release(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<ReleaseReq>) -> ApiResult<Json<serde_json::Value>> {
+async fn release(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(r): Json<ReleaseReq>,
+) -> ApiResult<Json<serde_json::Value>> {
     use crate::relay::ReleaseError;
     let (summary, raw) = s.store.get(&id).ok_or_else(not_found)?;
-    let cfg = s.relays.get(&r.relay).ok_or((StatusCode::BAD_REQUEST, Json(json!({ "error": ReleaseError::UnknownRelay.to_string() }))))?;
-    match crate::relay::release(cfg, &summary.envelope_from, &summary.envelope_to, &r.to, &raw).await {
+    let cfg = s.relays.get(&r.relay).ok_or((
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": ReleaseError::UnknownRelay.to_string() })),
+    ))?;
+    match crate::relay::release(
+        cfg,
+        &summary.envelope_from,
+        &summary.envelope_to,
+        &r.to,
+        &raw,
+    )
+    .await
+    {
         Ok(to) => Ok(Json(json!({ "ok": true, "relay": r.relay, "to": to }))),
-        Err(e @ ReleaseError::Send(_)) => Err((StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() })))),
-        Err(e) => Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() })))),
+        Err(e @ ReleaseError::Send(_)) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )),
     }
 }
 
@@ -224,7 +301,11 @@ struct Patch {
     read: Option<bool>,
 }
 
-async fn update(State(s): State<AppState>, Path(id): Path<String>, Json(p): Json<Patch>) -> ApiResult<impl IntoResponse> {
+async fn update(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(p): Json<Patch>,
+) -> ApiResult<impl IntoResponse> {
     let summary = match p.read {
         Some(r) => s.store.set_read(&id, r),
         None => s.store.get(&id).map(|(s, _)| s),
@@ -265,7 +346,11 @@ async fn mark_all_read(State(s): State<AppState>) -> StatusCode {
 }
 
 async fn delete_one(State(s): State<AppState>, Path(id): Path<String>) -> StatusCode {
-    if s.store.delete(&id) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+    if s.store.delete(&id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 async fn clear(State(s): State<AppState>) -> StatusCode {
@@ -278,17 +363,30 @@ struct RawQuery {
     download: Option<String>,
 }
 
-async fn raw(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<RawQuery>) -> ApiResult<Response> {
+async fn raw(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<RawQuery>,
+) -> ApiResult<Response> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let mut res = Response::new(Body::from(raw));
     let h = res.headers_mut();
-    if q.download.as_deref().is_some_and(|v| v == "1" || v == "true") {
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("message/rfc822"));
+    if q.download
+        .as_deref()
+        .is_some_and(|v| v == "1" || v == "true")
+    {
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("message/rfc822"),
+        );
         if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{id}.eml\"")) {
             h.insert(header::CONTENT_DISPOSITION, v);
         }
     } else {
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
     }
     Ok(res)
 }
@@ -311,13 +409,21 @@ struct HtmlQuery {
 const FORCED_DARK: &str = "<style data-bailee>html{filter:invert(1) hue-rotate(180deg);background:#fff}\
 img,picture,video,[style*=\"background-image\"]{filter:invert(1) hue-rotate(180deg)}</style>";
 
-async fn html(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<HtmlQuery>) -> ApiResult<Response> {
+async fn html(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HtmlQuery>,
+) -> ApiResult<Response> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let msg = mail::parse(&raw).ok_or_else(not_found)?;
     let body = msg.body_html(0).ok_or_else(not_found)?;
 
     if q.source.as_deref().is_some_and(|v| v == "1" || v == "true") {
-        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body.into_owned()).into_response());
+        return Ok((
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            body.into_owned(),
+        )
+            .into_response());
     }
 
     let body = body.replace("cid:", &format!("/api/messages/{id}/cid/"));
@@ -335,9 +441,18 @@ async fn html(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query
 
     let mut res = Response::new(Body::from(doc));
     let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(HTML_CSP));
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(HTML_CSP),
+    );
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     Ok(res)
 }
 
@@ -355,18 +470,34 @@ fn part_response(part: &mail_parser::MessagePart, download: bool) -> Response {
             None => ct.ctype().to_owned(),
         })
         .unwrap_or_else(|| "application/octet-stream".into());
-    let name = part.attachment_name().unwrap_or("attachment").replace(['"', '\r', '\n'], "");
+    let name = part
+        .attachment_name()
+        .unwrap_or("attachment")
+        .replace(['"', '\r', '\n'], "");
 
     let mut res = Response::new(Body::from(part.contents().to_vec()));
     let h = res.headers_mut();
     // Never let attachments render as active content on our origin.
-    let safe_ct = if ct.starts_with("image/") && ct != "image/svg+xml" { ct.as_str() } else if download { ct.as_str() } else { "application/octet-stream" };
+    let safe_ct = if ct.starts_with("image/") && ct != "image/svg+xml" {
+        ct.as_str()
+    } else if download {
+        ct.as_str()
+    } else {
+        "application/octet-stream"
+    };
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(safe_ct).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+        HeaderValue::from_str(safe_ct)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
     let disp = if download { "attachment" } else { "inline" };
     if let Ok(v) = HeaderValue::from_str(&format!("{disp}; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
@@ -374,7 +505,10 @@ fn part_response(part: &mail_parser::MessagePart, download: bool) -> Response {
     res
 }
 
-async fn attachment(State(s): State<AppState>, Path((id, index)): Path<(String, usize)>) -> ApiResult<Response> {
+async fn attachment(
+    State(s): State<AppState>,
+    Path((id, index)): Path<(String, usize)>,
+) -> ApiResult<Response> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let msg = mail::parse(&raw).ok_or_else(not_found)?;
     let part = msg.attachments().nth(index).ok_or_else(not_found)?;
@@ -382,17 +516,29 @@ async fn attachment(State(s): State<AppState>, Path((id, index)): Path<(String, 
 }
 
 /// Import an attached email as a message of its own and return its id.
-async fn open_attached(State(s): State<AppState>, Path((id, index)): Path<(String, usize)>) -> ApiResult<Json<serde_json::Value>> {
+async fn open_attached(
+    State(s): State<AppState>,
+    Path((id, index)): Path<(String, usize)>,
+) -> ApiResult<Json<serde_json::Value>> {
     let (parent, raw) = s.store.get(&id).ok_or_else(not_found)?;
     let msg = mail::parse(&raw).ok_or_else(not_found)?;
     let part = msg.attachments().nth(index).ok_or_else(not_found)?;
     let inner = bytes::Bytes::copy_from_slice(part.contents());
     let nested = mail::parse(&inner)
         .filter(|m| !m.headers().is_empty())
-        .ok_or((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": "attachment is not an email" }))))?;
+        .ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "attachment is not an email" })),
+        ))?;
     let env = crate::store::Envelope {
-        from: mail::mailboxes(nested.from()).first().and_then(|m| m.address.clone()).unwrap_or_default(),
-        to: mail::mailboxes(nested.to()).into_iter().filter_map(|m| m.address).collect(),
+        from: mail::mailboxes(nested.from())
+            .first()
+            .and_then(|m| m.address.clone())
+            .unwrap_or_default(),
+        to: mail::mailboxes(nested.to())
+            .into_iter()
+            .filter_map(|m| m.address)
+            .collect(),
         helo: format!("attachment of {}", parent.id),
     };
     drop(nested);
@@ -400,13 +546,19 @@ async fn open_attached(State(s): State<AppState>, Path((id, index)): Path<(Strin
     Ok(Json(json!({ "id": new_id })))
 }
 
-async fn by_cid(State(s): State<AppState>, Path((id, cid)): Path<(String, String)>) -> ApiResult<Response> {
+async fn by_cid(
+    State(s): State<AppState>,
+    Path((id, cid)): Path<(String, String)>,
+) -> ApiResult<Response> {
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let msg = mail::parse(&raw).ok_or_else(not_found)?;
     let part = msg
         .parts
         .iter()
-        .find(|p| p.content_id().is_some_and(|c| c.trim_matches(['<', '>']) == cid))
+        .find(|p| {
+            p.content_id()
+                .is_some_and(|c| c.trim_matches(['<', '>']) == cid)
+        })
         .ok_or_else(not_found)?;
     Ok(part_response(part, false))
 }
@@ -455,7 +607,11 @@ async fn static_files(uri: Uri) -> Response {
             .into_response();
     };
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let cache = if path.starts_with("_nuxt/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    let cache = if path.starts_with("_nuxt/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     (
         [
             (header::CONTENT_TYPE, mime.as_ref().to_owned()),

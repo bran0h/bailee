@@ -1,6 +1,9 @@
 //! Check that the links and images in a message actually resolve.
 
-use std::{sync::LazyLock, time::{Duration, Instant}};
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
@@ -66,7 +69,8 @@ async fn check_one(r: Resource) -> Checked {
     let started = Instant::now();
     let mut res = client.head(&out.url).send().await;
     // Many servers mishandle HEAD; retry those with GET.
-    if matches!(&res, Ok(r) if matches!(r.status().as_u16(), 403 | 404 | 405 | 501)) || res.is_err() {
+    if matches!(&res, Ok(r) if matches!(r.status().as_u16(), 403 | 404 | 405 | 501)) || res.is_err()
+    {
         res = client.get(&out.url).send().await;
     }
     out.ms = started.elapsed().as_millis() as u64;
@@ -77,11 +81,21 @@ async fn check_one(r: Resource) -> Checked {
             if r.url().as_str() != out.url {
                 out.final_url = Some(r.url().to_string());
             }
-            out.outcome = if status.is_success() { Outcome::Ok } else { Outcome::Broken };
+            out.outcome = if status.is_success() {
+                Outcome::Ok
+            } else {
+                Outcome::Broken
+            };
         }
         Err(e) => {
             out.outcome = Outcome::Error;
-            out.error = Some(if e.is_timeout() { "timed out".into() } else if e.is_connect() { "could not connect".into() } else { e.to_string() });
+            out.error = Some(if e.is_timeout() {
+                "timed out".into()
+            } else if e.is_connect() {
+                "could not connect".into()
+            } else {
+                e.to_string()
+            });
         }
     }
     out

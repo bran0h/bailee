@@ -4,8 +4,8 @@ mod http;
 mod linkcheck;
 mod mail;
 mod mailhog;
-mod relay;
 mod metrics;
+mod relay;
 mod smtp;
 mod store;
 
@@ -80,11 +80,18 @@ async fn main() -> std::io::Result<()> {
     let store = Arc::new(store::Store::new(args.max_messages, args.storage.clone())?);
 
     let auth = match args.ui_auth.as_deref() {
-        Some(spec) => Some(auth::Credentials::parse(spec).ok_or_else(|| std::io::Error::other("--ui-auth must be user:password"))?),
+        Some(spec) => Some(
+            auth::Credentials::parse(spec)
+                .ok_or_else(|| std::io::Error::other("--ui-auth must be user:password"))?,
+        ),
         None => None,
     };
 
-    let relays = Arc::new(relay::Relays::load(args.relay_config.as_deref(), &args.relays, args.relay_allow_any)?);
+    let relays = Arc::new(relay::Relays::load(
+        args.relay_config.as_deref(),
+        &args.relays,
+        args.relay_allow_any,
+    )?);
     for r in relays.list() {
         info!("relay {} → {}", r.name, r.host);
     }
@@ -108,7 +115,10 @@ async fn main() -> std::io::Result<()> {
         relays,
         smtp_addr: args.smtp,
     })
-    .layer(axum::middleware::from_fn_with_state(auth.clone(), auth::require));
+    .layer(axum::middleware::from_fn_with_state(
+        auth.clone(),
+        auth::require,
+    ));
     if auth.is_some() {
         info!("web UI and API require basic auth");
     }

@@ -100,7 +100,10 @@ impl std::fmt::Display for ReleaseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownRelay => write!(f, "unknown relay"),
-            Self::NotAllowed => write!(f, "releasing to arbitrary servers is disabled (start bailee with --relay-allow-any)"),
+            Self::NotAllowed => write!(
+                f,
+                "releasing to arbitrary servers is disabled (start bailee with --relay-allow-any)"
+            ),
             Self::BadAddress(a) => write!(f, "invalid address: {a}"),
             Self::NoRecipients => write!(f, "no recipients"),
             Self::Send(e) => write!(f, "{e}"),
@@ -113,8 +116,8 @@ impl Relays {
         let mut relays = BTreeMap::new();
         if let Some(path) = file {
             let data = std::fs::read(path)?;
-            let parsed: BTreeMap<String, RelayConfig> =
-                serde_json::from_slice(&data).map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
+            let parsed: BTreeMap<String, RelayConfig> = serde_json::from_slice(&data)
+                .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
             relays.extend(parsed);
         }
         for spec in urls {
@@ -142,7 +145,11 @@ impl Relays {
             .map(|(name, c)| RelayInfo {
                 name: name.clone(),
                 // Never expose credentials embedded in a URL.
-                host: c.url.as_deref().map(redact_url).unwrap_or_else(|| c.host.clone()),
+                host: c
+                    .url
+                    .as_deref()
+                    .map(redact_url)
+                    .unwrap_or_else(|| c.host.clone()),
                 port: c.port,
                 email: c.email.clone(),
             })
@@ -178,8 +185,15 @@ impl Relays {
         // Allowed when it names a configured relay's host and port.
         self.relays
             .values()
-            .find(|r| r.url.is_none() && r.host.eq_ignore_ascii_case(&cfg.host) && (cfg.port.is_none() || r.port == cfg.port))
-            .map(|r| RelayConfig { email: cfg.email.clone().or_else(|| r.email.clone()), ..r.clone() })
+            .find(|r| {
+                r.url.is_none()
+                    && r.host.eq_ignore_ascii_case(&cfg.host)
+                    && (cfg.port.is_none() || r.port == cfg.port)
+            })
+            .map(|r| RelayConfig {
+                email: cfg.email.clone().or_else(|| r.email.clone()),
+                ..r.clone()
+            })
             .ok_or(ReleaseError::NotAllowed)
     }
 }
@@ -197,7 +211,11 @@ fn transport(c: &RelayConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>, Rele
         AsyncSmtpTransport::<Tokio1Executor>::from_url(url).map_err(send)?
     } else {
         let port = c.port.unwrap_or(25);
-        let mode = c.tls.unwrap_or(if port == 465 { TlsMode::Tls } else { TlsMode::Opportunistic });
+        let mode = c.tls.unwrap_or(if port == 465 {
+            TlsMode::Tls
+        } else {
+            TlsMode::Opportunistic
+        });
         let params = || TlsParameters::new(c.host.clone()).map_err(send);
         let tls = match mode {
             TlsMode::None => Tls::None,
@@ -205,7 +223,9 @@ fn transport(c: &RelayConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>, Rele
             TlsMode::Starttls => Tls::Required(params()?),
             TlsMode::Tls => Tls::Wrapper(params()?),
         };
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&c.host).port(port).tls(tls)
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&c.host)
+            .port(port)
+            .tls(tls)
     };
     if let (Some(u), Some(p)) = (&c.username, &c.password) {
         if !u.is_empty() {
@@ -216,12 +236,20 @@ fn transport(c: &RelayConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>, Rele
 }
 
 fn addr(s: &str) -> Result<Address, ReleaseError> {
-    s.trim().parse().map_err(|_| ReleaseError::BadAddress(s.to_owned()))
+    s.trim()
+        .parse()
+        .map_err(|_| ReleaseError::BadAddress(s.to_owned()))
 }
 
 /// Send `raw` through the relay. Recipients: explicit list, else the relay's
 /// default `email`, else the original envelope recipients.
-pub async fn release(c: &RelayConfig, envelope_from: &str, original_to: &[String], to: &[String], raw: &[u8]) -> Result<Vec<String>, ReleaseError> {
+pub async fn release(
+    c: &RelayConfig,
+    envelope_from: &str,
+    original_to: &[String],
+    to: &[String],
+    raw: &[u8],
+) -> Result<Vec<String>, ReleaseError> {
     let rcpts: Vec<String> = if !to.is_empty() {
         to.to_vec()
     } else if let Some(e) = c.email.as_deref().filter(|e| !e.is_empty()) {
@@ -233,12 +261,22 @@ pub async fn release(c: &RelayConfig, envelope_from: &str, original_to: &[String
         return Err(ReleaseError::NoRecipients);
     }
     let from = c.from.as_deref().unwrap_or(envelope_from);
-    let from = if from.is_empty() { None } else { Some(addr(from)?) };
-    let to_addrs = rcpts.iter().map(|a| addr(a)).collect::<Result<Vec<_>, _>>()?;
+    let from = if from.is_empty() {
+        None
+    } else {
+        Some(addr(from)?)
+    };
+    let to_addrs = rcpts
+        .iter()
+        .map(|a| addr(a))
+        .collect::<Result<Vec<_>, _>>()?;
     let envelope = Envelope::new(from, to_addrs).map_err(|e| ReleaseError::Send(e.to_string()))?;
 
     let res = match transport(c) {
-        Ok(t) => t.send_raw(&envelope, raw).await.map_err(|e| ReleaseError::Send(e.to_string())),
+        Ok(t) => t
+            .send_raw(&envelope, raw)
+            .await
+            .map_err(|e| ReleaseError::Send(e.to_string())),
         Err(e) => Err(e),
     };
     match res {
@@ -270,13 +308,25 @@ mod tests {
 
     #[test]
     fn redacts_url_credentials() {
-        assert_eq!(redact_url("smtps://user:secret@smtp.test:465"), "smtps://smtp.test:465");
+        assert_eq!(
+            redact_url("smtps://user:secret@smtp.test:465"),
+            "smtps://smtp.test:465"
+        );
     }
 
     #[test]
     fn adhoc_requires_known_host() {
         let r = Relays::load(None, &[], false).unwrap();
-        let cfg = RelayConfig { url: None, host: "evil.test".into(), port: Some(25), tls: None, username: None, password: None, email: None, from: None };
+        let cfg = RelayConfig {
+            url: None,
+            host: "evil.test".into(),
+            port: Some(25),
+            tls: None,
+            username: None,
+            password: None,
+            email: None,
+            from: None,
+        };
         assert!(matches!(r.adhoc(cfg), Err(ReleaseError::NotAllowed)));
     }
 }

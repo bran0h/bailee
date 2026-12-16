@@ -101,11 +101,17 @@ struct Compiled {
 }
 
 fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+    needle.is_empty()
+        || hay
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn lower(s: &Option<String>) -> Option<String> {
-    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase)
+    s.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
 }
 
 pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
@@ -113,13 +119,21 @@ pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     if let Ok(ms) = s.parse::<i64>() {
         return DateTime::from_timestamp_millis(ms);
     }
-    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
 }
 
 impl Filter {
     fn compile(&self) -> Compiled {
         Compiled {
-            terms: self.q.as_deref().unwrap_or_default().split_whitespace().map(str::to_lowercase).collect(),
+            terms: self
+                .q
+                .as_deref()
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect(),
             to: lower(&self.to),
             from: lower(&self.from),
             subject: lower(&self.subject),
@@ -150,7 +164,13 @@ impl Compiled {
             }
         }
         if let Some(subj) = &self.subject {
-            if !s.subject.as_deref().unwrap_or_default().to_lowercase().contains(subj.as_str()) {
+            if !s
+                .subject
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains(subj.as_str())
+            {
                 return false;
             }
         }
@@ -158,10 +178,18 @@ impl Compiled {
             let exact = to.contains('@');
             let hit = |a: &str| {
                 let a = a.to_lowercase();
-                if exact { a == *to } else { a.contains(to.as_str()) }
+                if exact {
+                    a == *to
+                } else {
+                    a.contains(to.as_str())
+                }
             };
             let any = s.envelope_to.iter().any(|a| hit(a))
-                || s.to.iter().chain(&s.cc).filter_map(|m| m.address.as_deref()).any(hit);
+                || s.to
+                    .iter()
+                    .chain(&s.cc)
+                    .filter_map(|m| m.address.as_deref())
+                    .any(hit);
             if !any {
                 return false;
             }
@@ -169,8 +197,16 @@ impl Compiled {
         if let Some(from) = &self.from {
             let any = s.envelope_from.to_lowercase().contains(from.as_str())
                 || s.from.iter().any(|m| {
-                    m.address.as_deref().unwrap_or_default().to_lowercase().contains(from.as_str())
-                        || m.name.as_deref().unwrap_or_default().to_lowercase().contains(from.as_str())
+                    m.address
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(from.as_str())
+                        || m.name
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_lowercase()
+                            .contains(from.as_str())
                 });
             if !any {
                 return false;
@@ -311,7 +347,9 @@ impl Store {
 
     fn load(&mut self, dir: &std::path::Path) {
         let mut metas: BTreeMap<String, Meta> = BTreeMap::new();
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in rd.flatten() {
             let p = entry.path();
             if p.extension().is_some_and(|e| e == "json") {
@@ -333,7 +371,11 @@ impl Store {
                 Err(e) => warn!("missing .eml for {id}: {e}"),
             }
         }
-        info!("loaded {} messages from {}", inner.order.len(), dir.display());
+        info!(
+            "loaded {} messages from {}",
+            inner.order.len(),
+            dir.display()
+        );
     }
 
     fn persist(&self, op: PersistOp) {
@@ -411,7 +453,11 @@ impl Store {
             }
             total += 1;
         }
-        Page { total, unread, items }
+        Page {
+            total,
+            unread,
+            items,
+        }
     }
 
     /// Newest matching message, with its raw source.
@@ -428,7 +474,13 @@ impl Store {
     }
 
     /// Messages in storage order (oldest first) with raw data, for the MailHog API.
-    pub fn slice_with_raw(&self, filter: &Filter, offset: usize, limit: usize, newest_first: bool) -> (usize, Vec<(Summary, Bytes)>) {
+    pub fn slice_with_raw(
+        &self,
+        filter: &Filter,
+        offset: usize,
+        limit: usize,
+        newest_first: bool,
+    ) -> (usize, Vec<(Summary, Bytes)>) {
         let f = filter.compile();
         let inner = self.inner.read();
         let iter: Box<dyn Iterator<Item = &String>> = if newest_first {
@@ -461,12 +513,20 @@ impl Store {
             seen.sort();
             seen.dedup();
             for a in seen {
-                let c = rcpt.entry(a.clone()).or_insert(MailboxCount { name: a, total: 0, unread: 0 });
+                let c = rcpt.entry(a.clone()).or_insert(MailboxCount {
+                    name: a,
+                    total: 0,
+                    unread: 0,
+                });
                 c.total += 1;
                 c.unread += usize::from(!s.read);
             }
             if let Some(p) = &s.project {
-                let c = proj.entry(p.clone()).or_insert(MailboxCount { name: p.clone(), total: 0, unread: 0 });
+                let c = proj.entry(p.clone()).or_insert(MailboxCount {
+                    name: p.clone(),
+                    total: 0,
+                    unread: 0,
+                });
                 c.total += 1;
                 c.unread += usize::from(!s.read);
             }
@@ -476,12 +536,18 @@ impl Store {
             v.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
             v
         };
-        Mailboxes { recipients: sort(rcpt), projects: sort(proj) }
+        Mailboxes {
+            recipients: sort(rcpt),
+            projects: sort(proj),
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<(Summary, Bytes)> {
         let inner = self.inner.read();
-        inner.map.get(id).map(|e| (e.summary.clone(), e.raw.clone()))
+        inner
+            .map
+            .get(id)
+            .map(|e| (e.summary.clone(), e.raw.clone()))
     }
 
     pub fn raw(&self, id: &str) -> Option<Bytes> {
@@ -490,7 +556,10 @@ impl Store {
 
     pub fn set_read(&self, id: &str, read: bool) -> Option<Summary> {
         let changed = self.set_read_many(&[id.to_owned()], read);
-        changed.into_iter().next().or_else(|| self.get(id).map(|(s, _)| s))
+        changed
+            .into_iter()
+            .next()
+            .or_else(|| self.get(id).map(|(s, _)| s))
     }
 
     /// Returns the summaries that actually changed.
@@ -527,7 +596,11 @@ impl Store {
     pub fn delete_many(&self, ids: &[String]) -> Vec<String> {
         let removed: Vec<String> = {
             let mut inner = self.inner.write();
-            let removed: Vec<String> = ids.iter().filter(|id| inner.map.remove(*id).is_some()).cloned().collect();
+            let removed: Vec<String> = ids
+                .iter()
+                .filter(|id| inner.map.remove(*id).is_some())
+                .cloned()
+                .collect();
             if !removed.is_empty() {
                 let gone: std::collections::HashSet<&String> = removed.iter().collect();
                 inner.order.retain(|x| !gone.contains(x));
@@ -537,7 +610,9 @@ impl Store {
         if !removed.is_empty() {
             self.persist(PersistOp::Delete(removed.clone()));
             metrics::STORED.set(self.count() as u64);
-            self.emit(Event::Deleted { ids: removed.clone() });
+            self.emit(Event::Deleted {
+                ids: removed.clone(),
+            });
         }
         removed
     }
@@ -598,7 +673,9 @@ fn persist_loop(dir: PathBuf, mut rx: mpsc::UnboundedReceiver<PersistOp>) {
                 if let Ok(rd) = std::fs::read_dir(&dir) {
                     for e in rd.flatten() {
                         let p = e.path();
-                        if p.extension().is_some_and(|x| x == "eml" || x == "json" || x == "tmp") {
+                        if p.extension()
+                            .is_some_and(|x| x == "eml" || x == "json" || x == "tmp")
+                        {
                             let _ = std::fs::remove_file(p);
                         }
                     }

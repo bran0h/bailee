@@ -56,7 +56,11 @@ enum Line {
 }
 
 /// Read one line (including the terminator), refusing to buffer more than `max` bytes.
-async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>, max: usize) -> std::io::Result<Line> {
+async fn read_line<R: AsyncRead + Unpin>(
+    r: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Line> {
     buf.clear();
     let mut too_long = false;
     loop {
@@ -64,7 +68,13 @@ async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout"))??;
         if available.is_empty() {
-            return Ok(if buf.is_empty() && !too_long { Line::Eof } else if too_long { Line::TooLong } else { Line::Data(std::mem::take(buf)) });
+            return Ok(if buf.is_empty() && !too_long {
+                Line::Eof
+            } else if too_long {
+                Line::TooLong
+            } else {
+                Line::Data(std::mem::take(buf))
+            });
         }
         let (chunk, done) = match memchr(b'\n', available) {
             Some(i) => (&available[..=i], true),
@@ -81,7 +91,11 @@ async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>
         }
         r.consume(n);
         if done {
-            return Ok(if too_long { Line::TooLong } else { Line::Data(std::mem::take(buf)) });
+            return Ok(if too_long {
+                Line::TooLong
+            } else {
+                Line::Data(std::mem::take(buf))
+            });
         }
     }
 }
@@ -102,12 +116,18 @@ fn parse_path(arg: &str) -> Option<String> {
     }
 }
 
-async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<Config>) -> std::io::Result<()> {
+async fn handle(
+    sock: TcpStream,
+    peer: SocketAddr,
+    store: Arc<Store>,
+    cfg: Arc<Config>,
+) -> std::io::Result<()> {
     let (rd, mut wr) = sock.into_split();
     let mut rd = BufReader::with_capacity(64 * 1024, rd);
     let host = &cfg.hostname;
 
-    wr.write_all(format!("220 {host} ESMTP bailee ready\r\n").as_bytes()).await?;
+    wr.write_all(format!("220 {host} ESMTP bailee ready\r\n").as_bytes())
+        .await?;
 
     let mut helo = String::new();
     let mut from: Option<String> = None;
@@ -185,9 +205,11 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                     _ => false,
                 };
                 if ok {
-                    wr.write_all(b"235 2.7.0 Authentication successful\r\n").await?;
+                    wr.write_all(b"235 2.7.0 Authentication successful\r\n")
+                        .await?;
                 } else {
-                    wr.write_all(b"504 5.5.4 Unrecognized authentication type\r\n").await?;
+                    wr.write_all(b"504 5.5.4 Unrecognized authentication type\r\n")
+                        .await?;
                 }
             }
             "MAIL" => match parse_path(arg) {
@@ -196,7 +218,10 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                     rcpts.clear();
                     wr.write_all(b"250 2.1.0 Ok\r\n").await?;
                 }
-                None => wr.write_all(b"501 5.5.4 Syntax: MAIL FROM:<address>\r\n").await?,
+                None => {
+                    wr.write_all(b"501 5.5.4 Syntax: MAIL FROM:<address>\r\n")
+                        .await?
+                }
             },
             "RCPT" => {
                 if from.is_none() {
@@ -209,7 +234,10 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                             rcpts.push(addr);
                             wr.write_all(b"250 2.1.5 Ok\r\n").await?;
                         }
-                        None => wr.write_all(b"501 5.5.4 Syntax: RCPT TO:<address>\r\n").await?,
+                        None => {
+                            wr.write_all(b"501 5.5.4 Syntax: RCPT TO:<address>\r\n")
+                                .await?
+                        }
                     }
                 }
             }
@@ -218,7 +246,8 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                     wr.write_all(b"503 5.5.1 Need RCPT command\r\n").await?;
                     continue;
                 }
-                wr.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await?;
+                wr.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await?;
                 match read_data(&mut rd, &mut line, cfg.max_size).await? {
                     None => return Ok(()),
                     Some(Err(())) => {
@@ -231,10 +260,15 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                         let size = data.len();
                         metrics::RECEIVED.inc();
                         metrics::RECEIVED_BYTES.add(size as u64);
-                        let env = Envelope { from: env_from.clone(), to: env_to, helo: helo.clone() };
+                        let env = Envelope {
+                            from: env_from.clone(),
+                            to: env_to,
+                            helo: helo.clone(),
+                        };
                         let id = store.insert(env, data);
                         info!(%peer, %id, from = %env_from, size, "message received");
-                        wr.write_all(format!("250 2.0.0 Ok: queued as {id}\r\n").as_bytes()).await?;
+                        wr.write_all(format!("250 2.0.0 Ok: queued as {id}\r\n").as_bytes())
+                            .await?;
                     }
                 }
                 from = None;
@@ -246,15 +280,24 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                 wr.write_all(b"250 2.0.0 Ok\r\n").await?;
             }
             "NOOP" => wr.write_all(b"250 2.0.0 Ok\r\n").await?,
-            "VRFY" => wr.write_all(b"252 2.1.5 Cannot VRFY user, but will accept message\r\n").await?,
-            "HELP" => wr.write_all(b"214 2.0.0 bailee: a fake SMTP server for development\r\n").await?,
+            "VRFY" => {
+                wr.write_all(b"252 2.1.5 Cannot VRFY user, but will accept message\r\n")
+                    .await?
+            }
+            "HELP" => {
+                wr.write_all(b"214 2.0.0 bailee: a fake SMTP server for development\r\n")
+                    .await?
+            }
             "STARTTLS" => wr.write_all(b"454 4.7.0 TLS not available\r\n").await?,
             "QUIT" => {
                 wr.write_all(b"221 2.0.0 Bye\r\n").await?;
                 return Ok(());
             }
             "" => {}
-            _ => wr.write_all(b"502 5.5.2 Command not recognized\r\n").await?,
+            _ => {
+                wr.write_all(b"502 5.5.2 Command not recognized\r\n")
+                    .await?
+            }
         }
     }
 }
@@ -283,7 +326,11 @@ async fn read_data<R: AsyncRead + Unpin>(
         if too_big {
             continue;
         }
-        let content: &[u8] = if raw.first() == Some(&b'.') { &raw[1..] } else { &raw };
+        let content: &[u8] = if raw.first() == Some(&b'.') {
+            &raw[1..]
+        } else {
+            &raw
+        };
         if data.len() + content.len() > max_size {
             too_big = true;
             data.clear();

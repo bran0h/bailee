@@ -114,7 +114,11 @@ fn parse_headers(head: &[u8]) -> BTreeMap<String, Vec<String>> {
 }
 
 fn boundary(headers: &BTreeMap<String, Vec<String>>) -> Option<String> {
-    let ct = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"))?.1.first()?;
+    let ct = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))?
+        .1
+        .first()?;
     if !ct.to_ascii_lowercase().starts_with("multipart/") {
         return None;
     }
@@ -178,7 +182,10 @@ fn content(raw: &[u8], depth: usize) -> MhContent {
     let headers = parse_headers(head);
     let mime = match (depth < 8).then(|| boundary(&headers)).flatten() {
         Some(b) => Some(MhMime {
-            parts: split_parts(body, &b).into_iter().map(|p| content(p, depth + 1)).collect(),
+            parts: split_parts(body, &b)
+                .into_iter()
+                .map(|p| content(p, depth + 1))
+                .collect(),
         }),
         None => None,
     };
@@ -198,7 +205,9 @@ pub fn message(s: &Summary, raw: &Bytes) -> MhMessage {
         from: path(&s.envelope_from),
         to: s.envelope_to.iter().map(|a| path(a)).collect(),
         content: c,
-        created: s.received_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        created: s
+            .received_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         mime,
         raw: MhRaw {
             from: s.envelope_from.clone(),
@@ -214,7 +223,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/messages", get(v1_list).delete(clear))
         .route("/api/v1/messages/{id}", get(v1_get).delete(v1_delete))
         .route("/api/v1/messages/{id}/download", get(v1_download))
-        .route("/api/v1/messages/{id}/mime/part/{index}/download", get(v1_part))
+        .route(
+            "/api/v1/messages/{id}/mime/part/{index}/download",
+            get(v1_part),
+        )
         .route("/api/v1/messages/{id}/release", post(v1_release))
         .route("/api/v2/outgoing-smtp", get(outgoing_smtp))
         .route("/api/v2/messages", get(v2_list))
@@ -241,7 +253,12 @@ fn page(state: &AppState, f: &Filter, p: &V2Paging) -> Json<V2Page> {
     let limit = p.limit.unwrap_or(50).clamp(1, 5000);
     let (total, rows) = state.store.slice_with_raw(f, p.start, limit, true);
     let items: Vec<MhMessage> = rows.iter().map(|(s, r)| message(s, r)).collect();
-    Json(V2Page { total, count: items.len(), start: p.start, items })
+    Json(V2Page {
+        total,
+        count: items.len(),
+        start: p.start,
+        items,
+    })
 }
 
 async fn v2_list(State(s): State<AppState>, Query(p): Query<V2Paging>) -> Json<V2Page> {
@@ -254,28 +271,50 @@ struct Search {
     query: String,
 }
 
-async fn v2_search(State(s): State<AppState>, Query(q): Query<Search>, Query(p): Query<V2Paging>) -> Result<Json<V2Page>, StatusCode> {
+async fn v2_search(
+    State(s): State<AppState>,
+    Query(q): Query<Search>,
+    Query(p): Query<V2Paging>,
+) -> Result<Json<V2Page>, StatusCode> {
     let f = match q.kind.as_str() {
-        "from" => Filter { from: Some(q.query), ..Default::default() },
-        "to" => Filter { to: Some(q.query), ..Default::default() },
-        "containing" => Filter { contains: Some(q.query), ..Default::default() },
+        "from" => Filter {
+            from: Some(q.query),
+            ..Default::default()
+        },
+        "to" => Filter {
+            to: Some(q.query),
+            ..Default::default()
+        },
+        "containing" => Filter {
+            contains: Some(q.query),
+            ..Default::default()
+        },
         _ => return Err(StatusCode::BAD_REQUEST),
     };
     Ok(page(&s, &f, &p))
 }
 
 async fn v1_list(State(s): State<AppState>) -> Json<Vec<MhMessage>> {
-    let (_, rows) = s.store.slice_with_raw(&Filter::default(), 0, usize::MAX, true);
+    let (_, rows) = s
+        .store
+        .slice_with_raw(&Filter::default(), 0, usize::MAX, true);
     Json(rows.iter().map(|(s, r)| message(s, r)).collect())
 }
 
-async fn v1_get(State(s): State<AppState>, Path(id): Path<String>) -> Result<Json<MhMessage>, StatusCode> {
+async fn v1_get(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<MhMessage>, StatusCode> {
     let (sum, raw) = s.store.get(&id).ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(message(&sum, &raw)))
 }
 
 async fn v1_delete(State(s): State<AppState>, Path(id): Path<String>) -> StatusCode {
-    if s.store.delete(&id) { StatusCode::OK } else { StatusCode::NOT_FOUND }
+    if s.store.delete(&id) {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 async fn clear(State(s): State<AppState>) -> StatusCode {
@@ -287,23 +326,42 @@ fn attachment(body: Vec<u8>, ct: &'static str, filename: &str) -> Response {
     let mut res = Response::new(Body::from(body));
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", filename.replace(['"', '\r', '\n'], ""))) {
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"",
+        filename.replace(['"', '\r', '\n'], "")
+    )) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     res
 }
 
-async fn v1_download(State(s): State<AppState>, Path(id): Path<String>) -> Result<Response, StatusCode> {
+async fn v1_download(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
     let raw = s.store.raw(&id).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(attachment(raw.to_vec(), "message/rfc822", &format!("{id}.eml")))
+    Ok(attachment(
+        raw.to_vec(),
+        "message/rfc822",
+        &format!("{id}.eml"),
+    ))
 }
 
-async fn v1_part(State(s): State<AppState>, Path((id, index)): Path<(String, usize)>) -> Result<Response, StatusCode> {
+async fn v1_part(
+    State(s): State<AppState>,
+    Path((id, index)): Path<(String, usize)>,
+) -> Result<Response, StatusCode> {
     let raw = s.store.raw(&id).ok_or(StatusCode::NOT_FOUND)?;
     let (head, body) = split_head_body(&raw);
     let b = boundary(&parse_headers(head)).ok_or(StatusCode::NOT_FOUND)?;
-    let part = *split_parts(body, &b).get(index).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(attachment(part.to_vec(), "application/octet-stream", &format!("{id}-part-{index}")))
+    let part = *split_parts(body, &b)
+        .get(index)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(attachment(
+        part.to_vec(),
+        "application/octet-stream",
+        &format!("{id}-part-{index}"),
+    ))
 }
 
 async fn outgoing_smtp(State(s): State<AppState>) -> Json<serde_json::Value> {
@@ -318,11 +376,24 @@ struct V1Release {
     adhoc: crate::relay::RelayConfig,
 }
 
-async fn v1_release(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<V1Release>) -> Result<StatusCode, (StatusCode, String)> {
-    let (sum, raw) = s.store.get(&id).ok_or((StatusCode::NOT_FOUND, "not found".into()))?;
+async fn v1_release(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(r): Json<V1Release>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (sum, raw) = s
+        .store
+        .get(&id)
+        .ok_or((StatusCode::NOT_FOUND, "not found".into()))?;
     let cfg = match s.relays.get(&r.name) {
-        Some(c) => crate::relay::RelayConfig { email: r.adhoc.email.clone().or_else(|| c.email.clone()), ..c.clone() },
-        None => s.relays.adhoc(r.adhoc).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+        Some(c) => crate::relay::RelayConfig {
+            email: r.adhoc.email.clone().or_else(|| c.email.clone()),
+            ..c.clone()
+        },
+        None => s
+            .relays
+            .adhoc(r.adhoc)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
     };
     crate::relay::release(&cfg, &sum.envelope_from, &sum.envelope_to, &[], &raw)
         .await
@@ -356,6 +427,9 @@ mod tests {
     #[test]
     fn splits_paths() {
         let p = path("jane@example.com");
-        assert_eq!((p.mailbox.as_str(), p.domain.as_str()), ("jane", "example.com"));
+        assert_eq!(
+            (p.mailbox.as_str(), p.domain.as_str()),
+            ("jane", "example.com")
+        );
     }
 }

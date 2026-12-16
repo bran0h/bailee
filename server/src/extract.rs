@@ -29,7 +29,8 @@ pub struct Match {
 }
 
 static ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>(.*?)</a\s*>"#).unwrap()
+    Regex::new(r#"(?is)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>(.*?)</a\s*>"#)
+        .unwrap()
 });
 static IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<img\b[^>]*>"#).unwrap());
 static ATTR_SRC: LazyLock<Regex> =
@@ -37,11 +38,15 @@ static ATTR_SRC: LazyLock<Regex> =
 static ATTR_ALT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap());
-static BARE_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'()\[\]]+"#).unwrap());
+static BARE_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'()\[\]]+"#).unwrap());
 static DEFAULT_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9]{4,8}\b").unwrap());
 
 fn first_group(c: &regex::Captures) -> String {
-    (1..c.len()).find_map(|i| c.get(i)).map(|m| m.as_str().to_owned()).unwrap_or_default()
+    (1..c.len())
+        .find_map(|i| c.get(i))
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_default()
 }
 
 /// Minimal entity decoding: enough for URLs and short anchor texts.
@@ -76,23 +81,55 @@ pub fn resources(html: Option<&str>, text: Option<&str>) -> Vec<Resource> {
             let inner = c.get(4).map(|m| m.as_str()).unwrap_or_default();
             // An image-only link has no text; fall back to the image's alt.
             let text = clean_text(inner).or_else(|| {
-                ATTR_ALT.captures(inner).map(|a| decode_entities(&first_group(&a))).filter(|s| !s.is_empty())
+                ATTR_ALT
+                    .captures(inner)
+                    .map(|a| decode_entities(&first_group(&a)))
+                    .filter(|s| !s.is_empty())
             });
-            push(Resource { kind: Kind::Link, url, text }, &mut out);
+            push(
+                Resource {
+                    kind: Kind::Link,
+                    url,
+                    text,
+                },
+                &mut out,
+            );
         }
         for tag in IMG.find_iter(html) {
             let tag = tag.as_str();
-            let Some(src) = ATTR_SRC.captures(tag).map(|c| decode_entities(first_group(&c).trim())) else {
+            let Some(src) = ATTR_SRC
+                .captures(tag)
+                .map(|c| decode_entities(first_group(&c).trim()))
+            else {
                 continue;
             };
-            let text = ATTR_ALT.captures(tag).map(|c| decode_entities(&first_group(&c)));
-            push(Resource { kind: Kind::Image, url: src, text }, &mut out);
+            let text = ATTR_ALT
+                .captures(tag)
+                .map(|c| decode_entities(&first_group(&c)));
+            push(
+                Resource {
+                    kind: Kind::Image,
+                    url: src,
+                    text,
+                },
+                &mut out,
+            );
         }
     }
     if let Some(text) = text {
         for m in BARE_URL.find_iter(text) {
-            let url = m.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?']).to_owned();
-            push(Resource { kind: Kind::Link, url, text: None }, &mut out);
+            let url = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+                .to_owned();
+            push(
+                Resource {
+                    kind: Kind::Link,
+                    url,
+                    text: None,
+                },
+                &mut out,
+            );
         }
     }
     out
@@ -112,7 +149,9 @@ pub fn matches(text: &str, pattern: Option<&str>) -> Result<Vec<Match>, regex::E
         .captures_iter(text)
         .map(|c| Match {
             whole: c[0].to_owned(),
-            groups: (1..c.len()).map(|i| c.get(i).map(|m| m.as_str().to_owned())).collect(),
+            groups: (1..c.len())
+                .map(|i| c.get(i).map(|m| m.as_str().to_owned()))
+                .collect(),
         })
         .collect())
 }
@@ -126,12 +165,20 @@ mod tests {
         let html = r#"<p><a href="https://a.test/confirm?x=1&amp;y=2" class=btn>Confirm <b>email</b></a>
             <a href='https://a.test/logo'><img src="cid:logo" alt="Logo"></a>
             <img src=https://cdn.test/p.png></p>"#;
-        let r = resources(Some(html), Some("Or visit https://a.test/confirm?x=1&y=2. Thanks"));
+        let r = resources(
+            Some(html),
+            Some("Or visit https://a.test/confirm?x=1&y=2. Thanks"),
+        );
         assert_eq!(r[0].url, "https://a.test/confirm?x=1&y=2");
         assert_eq!(r[0].text.as_deref(), Some("Confirm email"));
         assert_eq!(r[1].text.as_deref(), Some("Logo"));
-        assert!(r.iter().any(|x| x.kind == Kind::Image && x.url == "cid:logo"));
-        assert!(r.iter().any(|x| x.kind == Kind::Image && x.url == "https://cdn.test/p.png" && x.text.is_none()));
+        assert!(
+            r.iter()
+                .any(|x| x.kind == Kind::Image && x.url == "cid:logo")
+        );
+        assert!(r.iter().any(|x| x.kind == Kind::Image
+            && x.url == "https://cdn.test/p.png"
+            && x.text.is_none()));
         // The text URL duplicates the first link.
         assert_eq!(r.iter().filter(|x| x.kind == Kind::Link).count(), 2);
     }

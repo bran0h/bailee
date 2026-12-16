@@ -17,13 +17,24 @@ impl Credentials {
     /// Parse `user:password`.
     pub fn parse(spec: &str) -> Option<Self> {
         let (user, pass) = spec.split_once(':')?;
-        (!user.is_empty() && !pass.is_empty()).then(|| Self { expected: spec.as_bytes().to_vec() })
+        (!user.is_empty() && !pass.is_empty()).then(|| Self {
+            expected: spec.as_bytes().to_vec(),
+        })
     }
 
     fn check(&self, header: Option<&HeaderValue>) -> bool {
-        let Some(v) = header.and_then(|h| h.to_str().ok()) else { return false };
-        let Some(b64) = v.strip_prefix("Basic ").or_else(|| v.strip_prefix("basic ")) else { return false };
-        let Ok(given) = STANDARD.decode(b64.trim()) else { return false };
+        let Some(v) = header.and_then(|h| h.to_str().ok()) else {
+            return false;
+        };
+        let Some(b64) = v
+            .strip_prefix("Basic ")
+            .or_else(|| v.strip_prefix("basic "))
+        else {
+            return false;
+        };
+        let Ok(given) = STANDARD.decode(b64.trim()) else {
+            return false;
+        };
         constant_time_eq(&given, &self.expected)
     }
 }
@@ -35,14 +46,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-pub async fn require(State(creds): State<Option<Credentials>>, req: Request, next: Next) -> Response {
-    let Some(creds) = creds else { return next.run(req).await };
+pub async fn require(
+    State(creds): State<Option<Credentials>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(creds) = creds else {
+        return next.run(req).await;
+    };
     if req.uri().path() == "/healthz" || creds.check(req.headers().get(header::AUTHORIZATION)) {
         return next.run(req).await;
     }
     (
         StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Basic realm=\"bailee\", charset=\"UTF-8\"")],
+        [(
+            header::WWW_AUTHENTICATE,
+            "Basic realm=\"bailee\", charset=\"UTF-8\"",
+        )],
         "authentication required",
     )
         .into_response()
@@ -55,8 +75,10 @@ mod tests {
     #[test]
     fn checks_basic_header() {
         let c = Credentials::parse("admin:s3cret").unwrap();
-        let ok = HeaderValue::from_str(&format!("Basic {}", STANDARD.encode("admin:s3cret"))).unwrap();
-        let bad = HeaderValue::from_str(&format!("Basic {}", STANDARD.encode("admin:nope"))).unwrap();
+        let ok =
+            HeaderValue::from_str(&format!("Basic {}", STANDARD.encode("admin:s3cret"))).unwrap();
+        let bad =
+            HeaderValue::from_str(&format!("Basic {}", STANDARD.encode("admin:nope"))).unwrap();
         assert!(c.check(Some(&ok)));
         assert!(!c.check(Some(&bad)));
         assert!(!c.check(None));

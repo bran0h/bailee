@@ -126,10 +126,17 @@ pub fn overview(raw: &[u8]) -> Overview {
         };
     };
 
-    let has_html = msg.html_body.iter().any(|&i| msg.parts.get(i as usize).is_some_and(|p| p.is_text_html()));
+    let has_html = msg
+        .html_body
+        .iter()
+        .any(|&i| msg.parts.get(i as usize).is_some_and(|p| p.is_text_html()));
     // mail-parser lists an HTML part under text_body when there is no
     // text/plain alternative, so only count real plain-text parts.
-    let has_text = msg.text_body.iter().any(|&i| msg.parts.get(i as usize).is_some_and(|p| p.is_text() && !p.is_text_html()));
+    let has_text = msg.text_body.iter().any(|&i| {
+        msg.parts
+            .get(i as usize)
+            .is_some_and(|p| p.is_text() && !p.is_text_html())
+    });
     let snippet = msg
         .body_text(0)
         .map(|t| make_snippet(&t, 220))
@@ -236,20 +243,27 @@ pub fn body(raw: &[u8]) -> Body {
             let filename = p.attachment_name().map(str::to_owned);
             let is_message = p.message().is_some()
                 || content_type.eq_ignore_ascii_case("message/rfc822")
-                || filename.as_deref().is_some_and(|f| f.to_ascii_lowercase().ends_with(".eml"));
+                || filename
+                    .as_deref()
+                    .is_some_and(|f| f.to_ascii_lowercase().ends_with(".eml"));
             Attachment {
                 index,
                 is_message,
                 filename,
                 content_type,
                 size: p.contents().len(),
-                content_id: p.content_id().map(|c| c.trim_matches(['<', '>']).to_owned()),
+                content_id: p
+                    .content_id()
+                    .map(|c| c.trim_matches(['<', '>']).to_owned()),
                 inline,
             }
         })
         .collect();
 
-    let has_html = msg.html_body.iter().any(|&i| msg.parts.get(i as usize).is_some_and(|p| p.is_text_html()));
+    let has_html = msg
+        .html_body
+        .iter()
+        .any(|&i| msg.parts.get(i as usize).is_some_and(|p| p.is_text_html()));
 
     Body {
         headers,
