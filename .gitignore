@@ -5,3 +5,4 @@ ui/.output/
 ui/.data/
 ui/dist/
 .DS_Store
+/dist/

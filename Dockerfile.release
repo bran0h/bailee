@@ -1,0 +1,11 @@
+# Packages prebuilt static binaries (see .github/workflows/release.yml):
+# dist/linux/amd64/bailee and dist/linux/arm64/bailee.
+FROM alpine:3 AS certs
+RUN apk add --no-cache ca-certificates
+
+FROM scratch
+ARG TARGETPLATFORM
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY dist/${TARGETPLATFORM}/bailee /bailee
+EXPOSE 1025 8025
+ENTRYPOINT ["/bailee"]
