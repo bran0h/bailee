@@ -20,7 +20,10 @@ use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tower_http::compression::CompressionLayer;
 
-use crate::{mail, store::Store};
+use crate::{
+    mail,
+    store::{Filter, Store},
+};
 
 #[derive(Embed)]
 #[folder = "../ui/.output/public"]
@@ -62,20 +65,20 @@ async fn info(State(s): State<AppState>) -> Json<serde_json::Value> {
         "smtp": s.smtp_addr,
         "messages": s.store.count(),
         "max_messages": s.store.max(),
+        "persistent": s.store.persistent(),
     }))
 }
 
 #[derive(Deserialize)]
-struct ListQuery {
-    q: Option<String>,
+struct Paging {
     #[serde(default)]
     offset: usize,
     limit: Option<usize>,
 }
 
-async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Json<serde_json::Value> {
+async fn list(State(s): State<AppState>, Query(f): Query<Filter>, Query(q): Query<Paging>) -> Json<serde_json::Value> {
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let page = s.store.list(q.q.as_deref(), q.offset, limit);
+    let page = s.store.list(&f, q.offset, limit);
     Json(json!({
         "total": page.total,
         "unread": page.unread,

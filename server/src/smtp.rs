@@ -11,7 +11,10 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use crate::store::Store;
+use crate::{
+    metrics,
+    store::{Envelope, Store},
+};
 
 const MAX_LINE: usize = 4096;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -29,6 +32,7 @@ pub async fn serve(listener: TcpListener, store: Arc<Store>, cfg: Config) {
         match listener.accept().await {
             Ok((sock, peer)) => {
                 let _ = sock.set_nodelay(true);
+                metrics::SMTP_SESSIONS.inc();
                 let store = store.clone();
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
@@ -105,6 +109,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
 
     wr.write_all(format!("220 {host} ESMTP bailee ready\r\n").as_bytes()).await?;
 
+    let mut helo = String::new();
     let mut from: Option<String> = None;
     let mut rcpts: Vec<String> = Vec::new();
     let mut line = Vec::with_capacity(512);
@@ -127,6 +132,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
 
         match verb.to_ascii_uppercase().as_str() {
             "EHLO" => {
+                helo = arg.to_owned();
                 from = None;
                 rcpts.clear();
                 let reply = format!(
@@ -136,6 +142,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                 wr.write_all(reply.as_bytes()).await?;
             }
             "HELO" => {
+                helo = arg.to_owned();
                 from = None;
                 rcpts.clear();
                 wr.write_all(format!("250 {host}\r\n").as_bytes()).await?;
@@ -215,13 +222,17 @@ async fn handle(sock: TcpStream, peer: SocketAddr, store: Arc<Store>, cfg: Arc<C
                 match read_data(&mut rd, &mut line, cfg.max_size).await? {
                     None => return Ok(()),
                     Some(Err(())) => {
+                        metrics::REJECTED.inc();
                         wr.write_all(b"552 5.3.4 Message too big\r\n").await?;
                     }
                     Some(Ok(data)) => {
                         let env_from = from.take().unwrap_or_default();
                         let env_to = std::mem::take(&mut rcpts);
                         let size = data.len();
-                        let id = store.insert(env_from.clone(), env_to, data);
+                        metrics::RECEIVED.inc();
+                        metrics::RECEIVED_BYTES.add(size as u64);
+                        let env = Envelope { from: env_from.clone(), to: env_to, helo: helo.clone() };
+                        let id = store.insert(env, data);
                         info!(%peer, %id, from = %env_from, size, "message received");
                         wr.write_all(format!("250 2.0.0 Ok: queued as {id}\r\n").as_bytes()).await?;
                     }

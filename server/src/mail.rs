@@ -21,6 +21,7 @@ impl Mailbox {
 
 /// Data extracted once, when a message is received.
 pub struct Overview {
+    pub project: Option<String>,
     pub subject: Option<String>,
     pub from: Vec<Mailbox>,
     pub to: Vec<Mailbox>,
@@ -89,6 +90,7 @@ pub fn mailboxes(addr: Option<&Address>) -> Vec<Mailbox> {
 pub fn overview(raw: &[u8]) -> Overview {
     let Some(msg) = parse(raw) else {
         return Overview {
+            project: None,
             subject: None,
             from: vec![],
             to: vec![],
@@ -109,6 +111,10 @@ pub fn overview(raw: &[u8]) -> Overview {
         .unwrap_or_default();
 
     Overview {
+        project: msg
+            .header_raw("X-Bailee-Project")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
         subject: msg.subject().map(str::to_owned),
         from: mailboxes(msg.from()),
         to: mailboxes(msg.to()),

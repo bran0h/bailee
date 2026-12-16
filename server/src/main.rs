@@ -1,9 +1,10 @@
 mod http;
 mod mail;
+mod metrics;
 mod smtp;
 mod store;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -29,6 +30,11 @@ struct Args {
     #[arg(long, env = "BAILEE_MAX_SIZE_MB", default_value_t = 32)]
     max_size_mb: usize,
 
+    /// Directory to persist messages in (one .eml + .json per message).
+    /// Without it, messages are kept in memory only.
+    #[arg(long, env = "BAILEE_STORAGE")]
+    storage: Option<PathBuf>,
+
     /// Hostname announced in the SMTP greeting
     #[arg(long, env = "BAILEE_HOSTNAME", default_value = "bailee")]
     hostname: String,
@@ -42,7 +48,7 @@ async fn main() -> std::io::Result<()> {
         .init();
 
     let args = Args::parse();
-    let store = Arc::new(store::Store::new(args.max_messages));
+    let store = Arc::new(store::Store::new(args.max_messages, args.storage.clone())?);
 
     let smtp_listener = TcpListener::bind(&args.smtp).await?;
     let http_listener = TcpListener::bind(&args.http).await?;

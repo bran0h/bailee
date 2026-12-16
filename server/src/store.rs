@@ -1,14 +1,22 @@
-//! In-memory message store with a capacity limit and a live event feed.
+//! In-memory message store with a capacity limit, a live event feed and
+//! optional on-disk persistence (one `.eml` + one `.json` sidecar per message).
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    path::PathBuf,
+};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
-use serde::Serialize;
-use tokio::sync::broadcast;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
+use tracing::{info, warn};
 
-use crate::mail::{self, Mailbox};
+use crate::{
+    mail::{self, Mailbox},
+    metrics,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Summary {
@@ -16,6 +24,8 @@ pub struct Summary {
     pub received_at: DateTime<Utc>,
     pub envelope_from: String,
     pub envelope_to: Vec<String>,
+    pub helo: String,
+    pub project: Option<String>,
     pub subject: Option<String>,
     pub from: Vec<Mailbox>,
     pub to: Vec<Mailbox>,
@@ -29,6 +39,26 @@ pub struct Summary {
     pub read: bool,
 }
 
+/// What is persisted next to the raw message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Meta {
+    pub id: String,
+    pub received_at: DateTime<Utc>,
+    pub envelope_from: String,
+    pub envelope_to: Vec<String>,
+    #[serde(default)]
+    pub helo: String,
+    #[serde(default)]
+    pub read: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Envelope {
+    pub from: String,
+    pub to: Vec<String>,
+    pub helo: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -36,6 +66,110 @@ pub enum Event {
     Deleted { ids: Vec<String> },
     Updated { message: Summary },
     Cleared,
+}
+
+/// Filters shared by listing, waiting and the MailHog search API.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct Filter {
+    /// Free text: every whitespace-separated term must match.
+    pub q: Option<String>,
+    /// Recipient (envelope or To/Cc). Exact when it contains `@`, substring otherwise.
+    pub to: Option<String>,
+    /// Sender (envelope or From), substring.
+    pub from: Option<String>,
+    /// Subject, substring.
+    pub subject: Option<String>,
+    /// `X-Bailee-Project` header value, exact.
+    pub project: Option<String>,
+    /// Only messages received at or after this time (RFC 3339 or epoch millis).
+    pub since: Option<String>,
+    /// Only messages received after the message with this id.
+    pub after: Option<String>,
+}
+
+struct Compiled {
+    terms: Vec<String>,
+    to: Option<String>,
+    from: Option<String>,
+    subject: Option<String>,
+    project: Option<String>,
+    since: Option<DateTime<Utc>>,
+    after: Option<String>,
+}
+
+fn lower(s: &Option<String>) -> Option<String> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase)
+}
+
+pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(ms) = s.parse::<i64>() {
+        return DateTime::from_timestamp_millis(ms);
+    }
+    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+}
+
+impl Filter {
+    fn compile(&self) -> Compiled {
+        Compiled {
+            terms: self.q.as_deref().unwrap_or_default().split_whitespace().map(str::to_lowercase).collect(),
+            to: lower(&self.to),
+            from: lower(&self.from),
+            subject: lower(&self.subject),
+            project: self.project.clone().filter(|p| !p.is_empty()),
+            since: self.since.as_deref().and_then(parse_time),
+            after: self.after.clone().filter(|a| !a.is_empty()),
+        }
+    }
+}
+
+impl Compiled {
+    fn matches(&self, e: &Entry) -> bool {
+        let s = &e.summary;
+        if let Some(after) = &self.after {
+            if s.id.as_str() <= after.as_str() {
+                return false;
+            }
+        }
+        if let Some(since) = self.since {
+            if s.received_at < since {
+                return false;
+            }
+        }
+        if let Some(p) = &self.project {
+            if s.project.as_ref() != Some(p) {
+                return false;
+            }
+        }
+        if let Some(subj) = &self.subject {
+            if !s.subject.as_deref().unwrap_or_default().to_lowercase().contains(subj.as_str()) {
+                return false;
+            }
+        }
+        if let Some(to) = &self.to {
+            let exact = to.contains('@');
+            let hit = |a: &str| {
+                let a = a.to_lowercase();
+                if exact { a == *to } else { a.contains(to.as_str()) }
+            };
+            let any = s.envelope_to.iter().any(|a| hit(a))
+                || s.to.iter().chain(&s.cc).filter_map(|m| m.address.as_deref()).any(hit);
+            if !any {
+                return false;
+            }
+        }
+        if let Some(from) = &self.from {
+            let any = s.envelope_from.to_lowercase().contains(from.as_str())
+                || s.from.iter().any(|m| {
+                    m.address.as_deref().unwrap_or_default().to_lowercase().contains(from.as_str())
+                        || m.name.as_deref().unwrap_or_default().to_lowercase().contains(from.as_str())
+                });
+            if !any {
+                return false;
+            }
+        }
+        self.terms.iter().all(|t| e.search.contains(t.as_str()))
+    }
 }
 
 struct Entry {
@@ -51,10 +185,18 @@ struct Inner {
     map: HashMap<String, Entry>,
 }
 
+enum PersistOp {
+    Save(Meta, Bytes),
+    Meta(Meta),
+    Delete(Vec<String>),
+    Clear,
+}
+
 pub struct Store {
     inner: RwLock<Inner>,
     max: usize,
     events: broadcast::Sender<Event>,
+    persist: Option<mpsc::UnboundedSender<PersistOp>>,
 }
 
 pub struct Page {
@@ -63,41 +205,40 @@ pub struct Page {
     pub items: Vec<Summary>,
 }
 
-impl Store {
-    pub fn new(max: usize) -> Self {
-        let (events, _) = broadcast::channel(1024);
-        Self {
-            inner: RwLock::new(Inner::default()),
-            max: max.max(1),
-            events,
-        }
-    }
+#[derive(Debug, Serialize)]
+pub struct MailboxCount {
+    pub name: String,
+    pub total: usize,
+    pub unread: usize,
+}
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
-    }
+#[derive(Debug, Serialize)]
+pub struct Mailboxes {
+    pub recipients: Vec<MailboxCount>,
+    pub projects: Vec<MailboxCount>,
+}
 
-    fn emit(&self, e: Event) {
-        // No receivers is fine.
-        let _ = self.events.send(e);
-    }
-
-    pub fn insert(&self, envelope_from: String, envelope_to: Vec<String>, raw: Bytes) -> String {
-        let ov = mail::overview(&raw);
-        let id = uuid::Uuid::now_v7().simple().to_string();
-        let mut search = ov.search_text();
+fn build_entry(meta: Meta, raw: Bytes) -> Entry {
+    let ov = mail::overview(&raw);
+    let mut search = ov.search_text();
+    search.push(' ');
+    search.push_str(&meta.envelope_from.to_lowercase());
+    for r in &meta.envelope_to {
         search.push(' ');
-        search.push_str(&envelope_from.to_lowercase());
-        for r in &envelope_to {
-            search.push(' ');
-            search.push_str(&r.to_lowercase());
-        }
-
-        let summary = Summary {
-            id: id.clone(),
-            received_at: Utc::now(),
-            envelope_from,
-            envelope_to,
+        search.push_str(&r.to_lowercase());
+    }
+    if let Some(p) = &ov.project {
+        search.push(' ');
+        search.push_str(&p.to_lowercase());
+    }
+    Entry {
+        summary: Summary {
+            id: meta.id,
+            received_at: meta.received_at,
+            envelope_from: meta.envelope_from,
+            envelope_to: meta.envelope_to,
+            helo: meta.helo,
+            project: ov.project,
             subject: ov.subject,
             from: ov.from,
             to: ov.to,
@@ -108,51 +249,145 @@ impl Store {
             attachments: ov.attachments,
             has_html: ov.has_html,
             has_text: ov.has_text,
-            read: false,
-        };
+            read: meta.read,
+        },
+        raw,
+        search,
+    }
+}
 
-        let evicted = {
-            let mut inner = self.inner.write();
-            inner.order.push_back(id.clone());
-            inner.map.insert(
-                id.clone(),
-                Entry {
-                    summary: summary.clone(),
-                    raw,
-                    search,
-                },
-            );
-            let mut evicted = Vec::new();
-            while inner.order.len() > self.max {
-                if let Some(old) = inner.order.pop_front() {
-                    inner.map.remove(&old);
-                    evicted.push(old);
+fn meta_of(s: &Summary) -> Meta {
+    Meta {
+        id: s.id.clone(),
+        received_at: s.received_at,
+        envelope_from: s.envelope_from.clone(),
+        envelope_to: s.envelope_to.clone(),
+        helo: s.helo.clone(),
+        read: s.read,
+    }
+}
+
+impl Store {
+    /// Create a store. With `dir`, previously saved messages are loaded and
+    /// every change is written back by a background task.
+    pub fn new(max: usize, dir: Option<PathBuf>) -> std::io::Result<Self> {
+        let (events, _) = broadcast::channel(4096);
+        let mut store = Self {
+            inner: RwLock::new(Inner::default()),
+            max: max.max(1),
+            events,
+            persist: None,
+        };
+        if let Some(dir) = dir {
+            std::fs::create_dir_all(&dir)?;
+            store.load(&dir);
+            let (tx, rx) = mpsc::unbounded_channel();
+            std::thread::Builder::new()
+                .name("bailee-persist".into())
+                .spawn(move || persist_loop(dir, rx))?;
+            store.persist = Some(tx);
+            // Apply the capacity limit to what was loaded (removes files too).
+            let evicted = store.evict();
+            if !evicted.is_empty() {
+                store.persist(PersistOp::Delete(evicted));
+            }
+        }
+        metrics::STORED.set(store.count() as u64);
+        Ok(store)
+    }
+
+    fn load(&mut self, dir: &std::path::Path) {
+        let mut metas: BTreeMap<String, Meta> = BTreeMap::new();
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "json") {
+                match std::fs::read(&p).map(|b| serde_json::from_slice::<Meta>(&b)) {
+                    Ok(Ok(m)) => {
+                        metas.insert(m.id.clone(), m);
+                    }
+                    _ => warn!("skipping unreadable {}", p.display()),
                 }
             }
-            evicted
-        };
+        }
+        let inner = self.inner.get_mut();
+        for (id, meta) in metas {
+            match std::fs::read(dir.join(format!("{id}.eml"))) {
+                Ok(raw) => {
+                    inner.order.push_back(id.clone());
+                    inner.map.insert(id, build_entry(meta, Bytes::from(raw)));
+                }
+                Err(e) => warn!("missing .eml for {id}: {e}"),
+            }
+        }
+        info!("loaded {} messages from {}", inner.order.len(), dir.display());
+    }
 
+    fn persist(&self, op: PersistOp) {
+        if let Some(tx) = &self.persist {
+            let _ = tx.send(op);
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, e: Event) {
+        let _ = self.events.send(e);
+    }
+
+    fn evict(&self) -> Vec<String> {
+        let mut inner = self.inner.write();
+        let mut evicted = Vec::new();
+        while inner.order.len() > self.max {
+            if let Some(old) = inner.order.pop_front() {
+                inner.map.remove(&old);
+                evicted.push(old);
+            }
+        }
+        evicted
+    }
+
+    pub fn insert(&self, env: Envelope, raw: Bytes) -> String {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let meta = Meta {
+            id: id.clone(),
+            received_at: Utc::now(),
+            envelope_from: env.from,
+            envelope_to: env.to,
+            helo: env.helo,
+            read: false,
+        };
+        let entry = build_entry(meta.clone(), raw.clone());
+        let summary = entry.summary.clone();
+
+        {
+            let mut inner = self.inner.write();
+            inner.order.push_back(id.clone());
+            inner.map.insert(id.clone(), entry);
+        }
+        self.persist(PersistOp::Save(meta, raw));
+        let evicted = self.evict();
         if !evicted.is_empty() {
+            self.persist(PersistOp::Delete(evicted.clone()));
             self.emit(Event::Deleted { ids: evicted });
         }
+        metrics::STORED.set(self.count() as u64);
         self.emit(Event::Created { message: summary });
         id
     }
 
-    pub fn list(&self, query: Option<&str>, offset: usize, limit: usize) -> Page {
+    /// Newest first.
+    pub fn list(&self, filter: &Filter, offset: usize, limit: usize) -> Page {
+        let f = filter.compile();
         let inner = self.inner.read();
-        let terms: Vec<String> = query
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-
         let mut total = 0;
         let mut unread = 0;
         let mut items = Vec::with_capacity(limit.min(inner.order.len()));
         for id in inner.order.iter().rev() {
             let Some(e) = inner.map.get(id) else { continue };
-            if !terms.iter().all(|t| e.search.contains(t.as_str())) {
+            if !f.matches(e) {
                 continue;
             }
             if !e.summary.read {
@@ -166,6 +401,71 @@ impl Store {
         Page { total, unread, items }
     }
 
+    /// Newest matching message, with its raw source.
+    pub fn latest(&self, filter: &Filter) -> Option<(Summary, Bytes)> {
+        let f = filter.compile();
+        let inner = self.inner.read();
+        inner
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| inner.map.get(id))
+            .find(|e| f.matches(e))
+            .map(|e| (e.summary.clone(), e.raw.clone()))
+    }
+
+    /// Messages in storage order (oldest first) with raw data, for the MailHog API.
+    pub fn slice_with_raw(&self, filter: &Filter, offset: usize, limit: usize, newest_first: bool) -> (usize, Vec<(Summary, Bytes)>) {
+        let f = filter.compile();
+        let inner = self.inner.read();
+        let iter: Box<dyn Iterator<Item = &String>> = if newest_first {
+            Box::new(inner.order.iter().rev())
+        } else {
+            Box::new(inner.order.iter())
+        };
+        let mut total = 0;
+        let mut out = Vec::new();
+        for id in iter {
+            let Some(e) = inner.map.get(id) else { continue };
+            if !f.matches(e) {
+                continue;
+            }
+            if total >= offset && out.len() < limit {
+                out.push((e.summary.clone(), e.raw.clone()));
+            }
+            total += 1;
+        }
+        (total, out)
+    }
+
+    pub fn mailboxes(&self) -> Mailboxes {
+        let inner = self.inner.read();
+        let mut rcpt: HashMap<String, MailboxCount> = HashMap::new();
+        let mut proj: HashMap<String, MailboxCount> = HashMap::new();
+        for e in inner.map.values() {
+            let s = &e.summary;
+            let mut seen: Vec<String> = s.envelope_to.iter().map(|a| a.to_lowercase()).collect();
+            seen.sort();
+            seen.dedup();
+            for a in seen {
+                let c = rcpt.entry(a.clone()).or_insert(MailboxCount { name: a, total: 0, unread: 0 });
+                c.total += 1;
+                c.unread += usize::from(!s.read);
+            }
+            if let Some(p) = &s.project {
+                let c = proj.entry(p.clone()).or_insert(MailboxCount { name: p.clone(), total: 0, unread: 0 });
+                c.total += 1;
+                c.unread += usize::from(!s.read);
+            }
+        }
+        let sort = |m: HashMap<String, MailboxCount>| {
+            let mut v: Vec<_> = m.into_values().collect();
+            v.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+            v
+        };
+        Mailboxes { recipients: sort(rcpt), projects: sort(proj) }
+    }
+
     pub fn get(&self, id: &str) -> Option<(Summary, Bytes)> {
         let inner = self.inner.read();
         inner.map.get(id).map(|e| (e.summary.clone(), e.raw.clone()))
@@ -176,49 +476,55 @@ impl Store {
     }
 
     pub fn set_read(&self, id: &str, read: bool) -> Option<Summary> {
-        let summary = {
-            let mut inner = self.inner.write();
-            let e = inner.map.get_mut(id)?;
-            if e.summary.read == read {
-                return Some(e.summary.clone());
-            }
-            e.summary.read = read;
-            e.summary.clone()
-        };
-        self.emit(Event::Updated { message: summary.clone() });
-        Some(summary)
+        let changed = self.set_read_many(&[id.to_owned()], read);
+        changed.into_iter().next().or_else(|| self.get(id).map(|(s, _)| s))
     }
 
-    pub fn mark_all_read(&self) {
+    /// Returns the summaries that actually changed.
+    pub fn set_read_many(&self, ids: &[String], read: bool) -> Vec<Summary> {
         let changed: Vec<Summary> = {
             let mut inner = self.inner.write();
-            inner
-                .map
-                .values_mut()
-                .filter(|e| !e.summary.read)
-                .map(|e| {
-                    e.summary.read = true;
-                    e.summary.clone()
+            ids.iter()
+                .filter_map(|id| {
+                    let e = inner.map.get_mut(id)?;
+                    if e.summary.read == read {
+                        return None;
+                    }
+                    e.summary.read = read;
+                    Some(e.summary.clone())
                 })
                 .collect()
         };
-        for s in changed {
-            self.emit(Event::Updated { message: s });
+        for s in &changed {
+            self.persist(PersistOp::Meta(meta_of(s)));
+            self.emit(Event::Updated { message: s.clone() });
         }
+        changed
+    }
+
+    pub fn mark_all_read(&self) {
+        let ids: Vec<String> = self.inner.read().order.iter().cloned().collect();
+        self.set_read_many(&ids, true);
     }
 
     pub fn delete(&self, id: &str) -> bool {
-        let removed = {
+        !self.delete_many(&[id.to_owned()]).is_empty()
+    }
+
+    pub fn delete_many(&self, ids: &[String]) -> Vec<String> {
+        let removed: Vec<String> = {
             let mut inner = self.inner.write();
-            if inner.map.remove(id).is_some() {
-                inner.order.retain(|x| x != id);
-                true
-            } else {
-                false
+            let removed: Vec<String> = ids.iter().filter(|id| inner.map.remove(*id).is_some()).cloned().collect();
+            if !removed.is_empty() {
+                let gone: std::collections::HashSet<&String> = removed.iter().collect();
+                inner.order.retain(|x| !gone.contains(x));
             }
+            removed
         };
-        if removed {
-            self.emit(Event::Deleted { ids: vec![id.to_owned()] });
+        if !removed.is_empty() {
+            self.persist(PersistOp::Delete(removed.clone()));
+            metrics::STORED.set(self.count() as u64);
+            self.emit(Event::Deleted { ids: removed.clone() });
         }
         removed
     }
@@ -229,6 +535,8 @@ impl Store {
             inner.order.clear();
             inner.map.clear();
         }
+        self.persist(PersistOp::Clear);
+        metrics::STORED.set(0);
         self.emit(Event::Cleared);
     }
 
@@ -238,5 +546,51 @@ impl Store {
 
     pub fn max(&self) -> usize {
         self.max
+    }
+
+    pub fn persistent(&self) -> bool {
+        self.persist.is_some()
+    }
+}
+
+fn persist_loop(dir: PathBuf, mut rx: mpsc::UnboundedReceiver<PersistOp>) {
+    let write_meta = |m: &Meta| {
+        let tmp = dir.join(format!("{}.json.tmp", m.id));
+        let res = serde_json::to_vec(m)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&tmp, b))
+            .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{}.json", m.id))));
+        if let Err(e) = res {
+            warn!("persist meta {}: {e}", m.id);
+        }
+    };
+    while let Some(op) = rx.blocking_recv() {
+        match op {
+            PersistOp::Save(meta, raw) => {
+                // Write the .eml first; the .json marks the message as complete.
+                if let Err(e) = std::fs::write(dir.join(format!("{}.eml", meta.id)), &raw) {
+                    warn!("persist {}: {e}", meta.id);
+                    continue;
+                }
+                write_meta(&meta);
+            }
+            PersistOp::Meta(meta) => write_meta(&meta),
+            PersistOp::Delete(ids) => {
+                for id in ids {
+                    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+                    let _ = std::fs::remove_file(dir.join(format!("{id}.eml")));
+                }
+            }
+            PersistOp::Clear => {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.extension().is_some_and(|x| x == "eml" || x == "json" || x == "tmp") {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
