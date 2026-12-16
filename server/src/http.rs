@@ -1,6 +1,6 @@
 //! HTTP API, WebSocket event feed and the embedded web UI.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -21,8 +21,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tower_http::compression::CompressionLayer;
 
 use crate::{
-    mail, metrics,
-    store::{Filter, Store},
+    extract, mail, metrics,
+    store::{Event, Filter, Store, Summary},
 };
 
 #[derive(Embed)]
@@ -42,11 +42,14 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(prometheus))
         .route("/api/messages", get(list).delete(clear))
         .route("/api/messages/read", post(mark_all_read))
+        .route("/api/messages/latest", get(latest))
         .route("/api/messages/{id}", get(detail).delete(delete_one).patch(update))
         .route("/api/messages/{id}/raw", get(raw))
         .route("/api/messages/{id}/html", get(html))
         .route("/api/messages/{id}/attachments/{index}", get(attachment))
         .route("/api/messages/{id}/cid/{cid}", get(by_cid))
+        .route("/api/messages/{id}/links", get(links))
+        .route("/api/messages/{id}/codes", get(codes))
         .route("/api/events", get(events))
         .merge(crate::mailhog::router())
         .fallback(static_files)
@@ -95,6 +98,10 @@ async fn list(State(s): State<AppState>, Query(f): Query<Filter>, Query(q): Quer
 
 async fn detail(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     let (summary, raw) = s.store.get(&id).ok_or_else(not_found)?;
+    detail_json(summary, raw).await
+}
+
+async fn detail_json(summary: Summary, raw: bytes::Bytes) -> ApiResult<Json<serde_json::Value>> {
     let body = tokio::task::spawn_blocking(move || mail::body(&raw))
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "parse failed" }))))?;
@@ -103,6 +110,75 @@ async fn detail(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<
         obj.extend(b);
     }
     Ok(Json(v))
+}
+
+/// Parse "5s", "500ms", "2m" or a plain number of seconds.
+fn parse_wait(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len()));
+    let n: f64 = num.parse().ok()?;
+    let secs = match unit {
+        "" | "s" => n,
+        "ms" => n / 1000.0,
+        "m" => n * 60.0,
+        _ => return None,
+    };
+    Some(Duration::from_secs_f64(secs.clamp(0.0, 120.0)))
+}
+
+#[derive(Deserialize)]
+struct Wait {
+    wait: Option<String>,
+}
+
+/// Newest message matching the filter. With `wait`, blocks until one
+/// arrives (up to 120 s), so tests don't need to sleep-and-poll.
+async fn latest(State(s): State<AppState>, Query(f): Query<Filter>, Query(w): Query<Wait>) -> ApiResult<Json<serde_json::Value>> {
+    let wait = match w.wait.as_deref() {
+        Some(v) => parse_wait(v).ok_or((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid wait, use e.g. 10s or 500ms" }))))?,
+        None => Duration::ZERO,
+    };
+    // Subscribe before the first lookup so nothing slips through in between.
+    let mut rx = s.store.subscribe();
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if let Some((summary, raw)) = s.store.latest(&f) {
+            return detail_json(summary, raw).await;
+        }
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(Event::Created { .. })) | Ok(Err(RecvError::Lagged(_))) => break,
+                Ok(Ok(_)) => continue,
+                Ok(Err(RecvError::Closed)) | Err(_) => {
+                    return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "no matching message" }))));
+                }
+            }
+        }
+    }
+}
+
+fn bodies(raw: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    let msg = mail::parse(raw)?;
+    Some((msg.body_html(0).map(|h| h.into_owned()), msg.body_text(0).map(|t| t.into_owned())))
+}
+
+async fn links(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Vec<extract::Resource>>> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    let (html, text) = bodies(&raw).unwrap_or_default();
+    Ok(Json(extract::resources(html.as_deref(), text.as_deref())))
+}
+
+#[derive(Deserialize)]
+struct CodeQuery {
+    pattern: Option<String>,
+}
+
+async fn codes(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<CodeQuery>) -> ApiResult<Json<serde_json::Value>> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    let (_, text) = bodies(&raw).unwrap_or_default();
+    let found = extract::matches(text.as_deref().unwrap_or_default(), q.pattern.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("invalid pattern: {e}") }))))?;
+    Ok(Json(json!({ "first": found.first().map(|m| &m.whole), "matches": found })))
 }
 
 #[derive(Deserialize)]

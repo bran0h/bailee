@@ -1,3 +1,4 @@
+mod extract;
 mod http;
 mod mail;
 mod mailhog;
