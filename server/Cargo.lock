@@ -237,6 +237,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rust-embed",
  "rustls",
  "rustls-pki-types",

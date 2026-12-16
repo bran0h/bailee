@@ -10,6 +10,7 @@ mod relay;
 mod smtp;
 mod store;
 mod tls;
+mod webhook;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -87,6 +88,19 @@ struct Args {
     #[arg(long, env = "BAILEE_TLS_KEY", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
+    /// POST every new message to this URL (repeatable or comma-separated).
+    /// Slack and Discord webhook URLs get a chat message, others a JSON event.
+    #[arg(long = "webhook", env = "BAILEE_WEBHOOK", value_delimiter = ',')]
+    webhooks: Vec<String>,
+
+    /// Sign webhook requests: X-Bailee-Signature = sha256=HMAC(secret, "<timestamp>.<body>")
+    #[arg(long, env = "BAILEE_WEBHOOK_SECRET")]
+    webhook_secret: Option<String>,
+
+    /// Public URL of the web UI, used for links in webhook notifications
+    #[arg(long, env = "BAILEE_PUBLIC_URL")]
+    public_url: Option<String>,
+
     /// Hostname announced in the SMTP greeting
     #[arg(long, env = "BAILEE_HOSTNAME", default_value = "bailee")]
     hostname: String,
@@ -140,6 +154,24 @@ async fn main() -> std::io::Result<()> {
     for r in relays.list() {
         info!("relay {} → {}", r.name, r.host);
     }
+
+    let targets = args
+        .webhooks
+        .iter()
+        .map(|u| webhook::Target::parse(u))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(std::io::Error::other)?;
+    for t in &targets {
+        info!("webhook → {}", t.display());
+    }
+    webhook::spawn(
+        store.clone(),
+        webhook::Config {
+            targets,
+            secret: args.webhook_secret.clone(),
+            public_url: args.public_url.clone(),
+        },
+    );
 
     let starttls = args.smtp_tls || args.smtp_require_tls;
     let tls = if starttls || args.smtps.is_some() {

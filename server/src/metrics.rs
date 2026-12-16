@@ -29,9 +29,11 @@ pub static REJECTED: Counter = Counter::new();
 pub static SMTP_SESSIONS: Counter = Counter::new();
 pub static RELEASED: Counter = Counter::new();
 pub static RELEASE_FAILED: Counter = Counter::new();
+pub static WEBHOOKS_SENT: Counter = Counter::new();
+pub static WEBHOOK_FAILURES: Counter = Counter::new();
 
 pub fn render() -> String {
-    let rows: [(&str, &str, &str, &Counter); 7] = [
+    let rows: [(&str, &str, &str, &Counter); 9] = [
         (
             "bailee_messages_stored",
             "gauge",
@@ -73,6 +75,18 @@ pub fn render() -> String {
             "counter",
             "Failed release attempts.",
             &RELEASE_FAILED,
+        ),
+        (
+            "bailee_webhooks_sent_total",
+            "counter",
+            "Webhook deliveries that succeeded.",
+            &WEBHOOKS_SENT,
+        ),
+        (
+            "bailee_webhook_failures_total",
+            "counter",
+            "Webhook deliveries that failed after retries.",
+            &WEBHOOK_FAILURES,
         ),
     ];
     let mut out = String::with_capacity(1024);
