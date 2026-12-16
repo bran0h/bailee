@@ -52,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/{id}/attachments/{index}", get(attachment))
         .route("/api/messages/{id}/cid/{cid}", get(by_cid))
         .route("/api/messages/{id}/links", get(links))
+        .route("/api/messages/{id}/check-links", post(check_links))
         .route("/api/messages/{id}/release", post(release))
         .route("/api/relays", get(relays))
         .route("/api/messages/{id}/codes", get(codes))
@@ -172,6 +173,13 @@ async fn links(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<J
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let (html, text) = bodies(&raw).unwrap_or_default();
     Ok(Json(extract::resources(html.as_deref(), text.as_deref())))
+}
+
+async fn check_links(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Vec<crate::linkcheck::Checked>>> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    let (html, text) = bodies(&raw).unwrap_or_default();
+    let resources = extract::resources(html.as_deref(), text.as_deref());
+    Ok(Json(crate::linkcheck::check(resources).await))
 }
 
 #[derive(Deserialize)]

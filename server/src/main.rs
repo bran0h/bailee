@@ -1,5 +1,6 @@
 mod extract;
 mod http;
+mod linkcheck;
 mod mail;
 mod mailhog;
 mod relay;
@@ -63,6 +64,12 @@ async fn main() -> std::io::Result<()> {
         .with_target(false)
         .with_max_level(tracing::Level::INFO)
         .init();
+
+    // One TLS backend for both the relay client and the link checker. ring is
+    // "deprecated" only for lacking post-quantum key exchange; it keeps the
+    // build free of C/CMake dependencies, which matters more for a dev tool.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let args = Args::parse();
     let store = Arc::new(store::Store::new(args.max_messages, args.storage.clone())?);
