@@ -2,8 +2,8 @@ apiVersion: v2
 name: bailee
 description: Fast mail catcher for development and staging. SMTP server, web UI and API in one small binary.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.2.0
+appVersion: "0.2.0"
 home: https://github.com/bran0h/bailee
 sources:
   - https://github.com/bran0h/bailee

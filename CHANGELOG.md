@@ -2,7 +2,7 @@
 
 All notable changes to bailee. Generated from commit messages with [git-cliff](https://git-cliff.org).
 
-## Unreleased
+## [0.2.0](https://github.com/bran0h/bailee/releases/tag/v0.2.0) - 2026-12-16
 
 ### Features
 
@@ -15,6 +15,7 @@ All notable changes to bailee. Generated from commit messages with [git-cliff](h
 ### Bug fixes
 
 - **server:** No ANSI colors in logs when output is not a terminal ([711684a](https://github.com/bran0h/bailee/commit/711684a23837c82175a3fb5268480df6148f82e1))
+- **chart:** Move license to an annotation ([ec5b4bf](https://github.com/bran0h/bailee/commit/ec5b4bf0666e444dfd834f68e380ddb07fe25e97))
 
 ### Performance
 
@@ -27,6 +28,8 @@ All notable changes to bailee. Generated from commit messages with [git-cliff](h
 
 - Add the brew trust step to the Homebrew instructions ([89f3332](https://github.com/bran0h/bailee/commit/89f333291643b915b75a37a3701f588e6c558c51))
 - Testcontainers examples ([783eff7](https://github.com/bran0h/bailee/commit/783eff77d0af8d9a1edd66b4bcf30be92106e6ad))
+- Screenshots, benchmark and the new features in the README ([8cac961](https://github.com/bran0h/bailee/commit/8cac961f5c5c36e168dba6df4c16e79c45482447))
+- Update the changelog ([a4771aa](https://github.com/bran0h/bailee/commit/a4771aa5e3bfadeedfb57ee4b8c6fa52ba49241b))
 
 ### Build and CI
 
