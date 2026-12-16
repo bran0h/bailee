@@ -25,7 +25,9 @@ It's a single ~7 MB static binary (Rust, with the Nuxt UI embedded). It's also a
 **Homebrew** (macOS and Linux)
 
 ```sh
-brew install bran0h/tap/bailee
+brew tap bran0h/tap
+brew trust bran0h/tap             # Homebrew asks you to trust third-party taps
+brew install bailee
 brew services start bailee        # optional: run in the background
 ```
 
