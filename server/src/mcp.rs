@@ -280,6 +280,16 @@ fn tools() -> Vec<Value> {
             json!({ "readOnlyHint": true, "openWorldHint": true }),
         ),
         tool(
+            "check_deliverability",
+            "Check deliverability",
+            "Verify the message's DKIM signatures (looks up the public keys in DNS) and compute a \
+             heuristic spam score (SpamAssassin-style rules; 5.0 or more is likely spam), with the \
+             rules that matched and how to fix them.",
+            id_prop(),
+            &["id"],
+            json!({ "readOnlyHint": true, "openWorldHint": true }),
+        ),
+        tool(
             "list_mailboxes",
             "List mailboxes",
             "Message and unread counts per recipient and per X-Bailee-Project.",
@@ -493,6 +503,11 @@ async fn call(s: &AppState, name: &str, args: &Map<String, Value>) -> Result<Val
             let checked =
                 linkcheck::check(extract::resources(html.as_deref(), text.as_deref())).await;
             Ok(json!(checked))
+        }
+        "check_deliverability" => {
+            let id = id_arg(args)?;
+            let raw = s.store.raw(&id).ok_or_else(|| not_found(&id))?;
+            Ok(json!(crate::deliverability::check(&raw).await))
         }
         "list_mailboxes" => Ok(json!(s.store.mailboxes())),
         "mark_read" => {

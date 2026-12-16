@@ -15,6 +15,15 @@ interface Checked {
   ms: number
 }
 
+interface Deliverability {
+  dkim: {
+    status: 'pass' | 'fail' | 'none' | 'error'
+    signatures: { domain: string | null, selector: string | null, result: string, detail: string | null }[]
+  }
+  spam: { score: number, threshold: number, rules: { id: string, points: number, description: string }[] }
+}
+
+const deliv = ref<Deliverability | null>(null)
 const html = ref<string | null>(null)
 const basics = ref<Finding[]>([])
 const compat = ref<Finding[]>([])
@@ -25,6 +34,16 @@ const checking = ref(false)
 async function run() {
   const d = props.detail
   linkResults.value = null
+  deliv.value = null
+  const id = d.id
+  $fetch<Deliverability>(`/api/messages/${id}/deliverability`)
+    .then((r) => {
+      if (props.detail.id === id) {
+        deliv.value = r
+        report()
+      }
+    })
+    .catch(() => {})
   html.value = d.has_html
     ? await $fetch<string>(`/api/messages/${d.id}/html`, { query: { source: 1 }, responseType: 'text' }).catch(() => null)
     : null
@@ -36,7 +55,7 @@ async function run() {
 }
 
 function report() {
-  const all = [...basics.value, ...compat.value, ...(linkResults.value ?? []).map(toFinding)]
+  const all = [...deliverabilityFindings.value, ...basics.value, ...compat.value, ...(linkResults.value ?? []).map(toFinding)]
   emit('counts', {
     errors: all.filter(f => f.level === 'error').length,
     warnings: all.filter(f => f.level === 'warn').length,
@@ -60,6 +79,35 @@ async function checkLinks() {
 
 watch(() => props.detail.id, run, { immediate: true })
 
+const spamLevel = computed<Level>(() => {
+  const s = deliv.value?.spam
+  if (!s) return 'info'
+  return s.score >= s.threshold ? 'error' : s.score >= s.threshold / 2 ? 'warn' : 'ok'
+})
+
+const dkimFinding = computed<Finding | null>(() => {
+  const d = deliv.value?.dkim
+  if (!d) return null
+  const domains = d.signatures.map(s => s.domain).filter(Boolean).join(', ')
+  switch (d.status) {
+    case 'pass': return { level: 'ok', title: `DKIM signature valid (${domains})` }
+    case 'none': return { level: 'info', title: 'Not DKIM-signed', detail: 'Normal for development. Production mail should be signed, or Gmail and Yahoo may reject it.' }
+    case 'error': return { level: 'info', title: 'DKIM could not be checked', detail: 'The signing key lookup (DNS) failed or timed out.' }
+    default: return {
+      level: 'error',
+      title: `DKIM signature invalid${domains ? ` (${domains})` : ''}`,
+      detail: d.signatures.map(s => s.detail).filter(Boolean).join('; ') || undefined,
+    }
+  }
+})
+
+const deliverabilityFindings = computed<Finding[]>(() => {
+  if (!deliv.value) return []
+  const out: Finding[] = [{ level: spamLevel.value, title: 'spam' }]
+  if (dkimFinding.value) out.push(dkimFinding.value)
+  return out
+})
+
 const icon: Record<Level, 'alert' | 'info' | 'check'> = { error: 'alert', warn: 'alert', info: 'info', ok: 'check' }
 
 type Row = Omit<Checked, 'outcome' | 'kind'> & { kind: string, outcome: Checked['outcome'] | null }
@@ -72,6 +120,34 @@ const httpCount = computed(() => resources.value.filter(r => /^https?:/i.test(r.
 
 <template>
   <div class="checks">
+    <section>
+      <h2>Deliverability</h2>
+      <p v-if="!deliv" class="note">Checking…</p>
+      <template v-else>
+        <div class="score" :class="spamLevel">
+          <div class="score-num">
+            <strong>{{ deliv.spam.score.toFixed(1) }}</strong>
+            <span>/ {{ deliv.spam.threshold.toFixed(1) }}</span>
+          </div>
+          <div class="score-body">
+            <strong>{{ spamLevel === 'error' ? 'Likely to be marked as spam' : spamLevel === 'warn' ? 'Some spam signals' : 'Low spam score' }}</strong>
+            <div class="meter"><span :style="{ width: `${Math.min(100, deliv.spam.score / deliv.spam.threshold * 100)}%` }" /></div>
+            <p>Heuristics in the spirit of SpamAssassin; 5.0 or more is usually treated as spam.</p>
+          </div>
+        </div>
+        <ul>
+          <li v-if="dkimFinding" :class="dkimFinding.level">
+            <Icon :name="icon[dkimFinding.level]" :size="15" />
+            <div><strong>{{ dkimFinding.title }}</strong><p v-if="dkimFinding.detail">{{ dkimFinding.detail }}</p></div>
+          </li>
+          <li v-for="r in deliv.spam.rules" :key="r.id" :class="r.points >= 1.5 ? 'error' : 'warn'">
+            <span class="points">+{{ r.points.toFixed(1) }}</span>
+            <div><strong>{{ r.description }}</strong><p class="rule-id">{{ r.id }}</p></div>
+          </li>
+        </ul>
+      </template>
+    </section>
+
     <section>
       <h2>Basics</h2>
       <ul>
@@ -152,6 +228,28 @@ li p a { color: var(--accent); text-decoration: none; margin-left: 4px; }
 .warn .icon { color: #d97706; }
 .info .icon { color: var(--text-3); }
 .ok .icon, .status.ok, .summary.ok { color: #16a34a; }
+.score {
+  display: flex; gap: 16px; align-items: center;
+  padding: 14px 16px; border-radius: 12px; background: var(--panel); border: 1px solid var(--border);
+}
+.score-num { display: flex; align-items: baseline; gap: 4px; min-width: 84px; }
+.score-num strong { font-size: 30px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.score-num span { color: var(--text-3); font-size: 13px; }
+.score-body { flex: 1; display: grid; gap: 6px; }
+.score-body strong { font-size: 13.5px; font-weight: 600; }
+.score-body p { margin: 0; color: var(--text-3); font-size: 12px; }
+.meter { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.meter span { display: block; height: 100%; border-radius: 3px; background: currentColor; transition: width .3s; }
+.score.ok .score-num strong, .score.ok .meter { color: #16a34a; }
+.score.warn .score-num strong, .score.warn .meter { color: #d97706; }
+.score.error .score-num strong, .score.error .meter { color: var(--danger); }
+.points {
+  font-variant-numeric: tabular-nums; font-weight: 650; font-size: 12px; min-width: 30px;
+  margin-top: 1px;
+}
+.warn .points { color: #d97706; }
+.error .points { color: var(--danger); }
+.rule-id { font-family: var(--mono); font-size: 11px !important; color: var(--text-3) !important; }
 .note { margin: 0; font-size: 12.5px; color: var(--text-3); }
 .summary { margin: 0; display: flex; align-items: center; gap: 6px; font-weight: 550; font-size: 13.5px; }
 table { border-collapse: collapse; font-size: 12.5px; width: 100%; }

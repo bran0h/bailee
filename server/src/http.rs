@@ -70,6 +70,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/{id}/cid/{cid}", get(by_cid))
         .route("/api/messages/{id}/links", get(links))
         .route("/api/messages/{id}/check-links", post(check_links))
+        .route("/api/messages/{id}/deliverability", get(deliverability))
         .route("/api/messages/{id}/release", post(release))
         .route("/api/relays", get(relays))
         .route("/api/messages/{id}/codes", get(codes))
@@ -234,6 +235,14 @@ async fn links(
     let raw = s.store.raw(&id).ok_or_else(not_found)?;
     let (html, text) = bodies(&raw).unwrap_or_default();
     Ok(Json(extract::resources(html.as_deref(), text.as_deref())))
+}
+
+async fn deliverability(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<crate::deliverability::Report>> {
+    let raw = s.store.raw(&id).ok_or_else(not_found)?;
+    Ok(Json(crate::deliverability::check(&raw).await))
 }
 
 async fn check_links(
