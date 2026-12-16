@@ -91,6 +91,7 @@ async fn info(State(s): State<AppState>) -> Json<serde_json::Value> {
         "messages": s.store.count(),
         "max_messages": s.store.max(),
         "persistent": s.store.persistent(),
+        "max_age_seconds": s.store.max_age().map(|d| d.as_secs()),
         "relays": s.relays.list(),
     }))
 }

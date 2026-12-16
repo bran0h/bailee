@@ -243,6 +243,7 @@ enum PersistOp {
 pub struct Store {
     inner: RwLock<Inner>,
     max: usize,
+    max_age: Option<std::time::Duration>,
     events: broadcast::Sender<Event>,
     persist: Option<mpsc::UnboundedSender<PersistOp>>,
 }
@@ -323,6 +324,7 @@ impl Store {
         let mut store = Self {
             inner: RwLock::new(Inner::default()),
             max: max.max(1),
+            max_age: None,
             events,
             persist: None,
         };
@@ -651,6 +653,43 @@ impl Store {
         self.emit(Event::Cleared);
     }
 
+    /// Delete messages older than `max_age` as well (see [`Store::expire`]).
+    pub fn with_max_age(mut self, max_age: Option<std::time::Duration>) -> Self {
+        self.max_age = max_age;
+        self
+    }
+
+    pub fn max_age(&self) -> Option<std::time::Duration> {
+        self.max_age
+    }
+
+    /// Delete every message received more than `max_age` ago; returns how many.
+    pub fn expire(&self) -> usize {
+        let Some(age) = self.max_age else { return 0 };
+        let Ok(age) = chrono::Duration::from_std(age) else {
+            return 0;
+        };
+        let cutoff = Utc::now() - age;
+        let old: Vec<String> = {
+            let inner = self.inner.read();
+            inner
+                .order
+                .iter()
+                .filter(|id| {
+                    inner
+                        .map
+                        .get(*id)
+                        .is_some_and(|e| e.summary.received_at < cutoff)
+                })
+                .cloned()
+                .collect()
+        };
+        if old.is_empty() {
+            return 0;
+        }
+        self.delete_many(&old).len()
+    }
+
     pub fn count(&self) -> usize {
         self.inner.read().order.len()
     }
@@ -705,5 +744,38 @@ fn persist_loop(dir: PathBuf, mut rx: mpsc::UnboundedReceiver<PersistOp>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env() -> Envelope {
+        Envelope {
+            from: "a@x.test".into(),
+            to: vec!["b@x.test".into()],
+            helo: "t".into(),
+        }
+    }
+
+    #[test]
+    fn expire_removes_only_old_messages() {
+        let store = Store::new(10, None)
+            .unwrap()
+            .with_max_age(Some(std::time::Duration::from_secs(3600)));
+        let old = store.insert(env(), Bytes::from_static(b"Subject: old\r\n\r\nx"));
+        store.insert(env(), Bytes::from_static(b"Subject: new\r\n\r\nx"));
+        store
+            .inner
+            .write()
+            .map
+            .get_mut(&old)
+            .unwrap()
+            .summary
+            .received_at -= chrono::Duration::hours(2);
+        assert_eq!(store.expire(), 1);
+        assert_eq!(store.count(), 1);
+        assert!(store.get(&old).is_none());
     }
 }

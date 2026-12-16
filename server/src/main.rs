@@ -36,6 +36,10 @@ struct Args {
     #[arg(long, env = "BAILEE_MAX_SIZE_MB", default_value_t = 32)]
     max_size_mb: usize,
 
+    /// Delete messages older than this, e.g. 30m, 12h or 7d
+    #[arg(long, env = "BAILEE_MAX_AGE", value_parser = parse_duration)]
+    max_age: Option<std::time::Duration>,
+
     /// Directory to persist messages in (one .eml + .json per message).
     /// Without it, messages are kept in memory only.
     #[arg(long, env = "BAILEE_STORAGE")]
@@ -78,7 +82,23 @@ async fn main() -> std::io::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let args = Args::parse();
-    let store = Arc::new(store::Store::new(args.max_messages, args.storage.clone())?);
+    let store = Arc::new(
+        store::Store::new(args.max_messages, args.storage.clone())?.with_max_age(args.max_age),
+    );
+    if let Some(age) = args.max_age {
+        info!("deleting messages older than {}", humantime(age));
+        let store = store.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let n = store.expire();
+                if n > 0 {
+                    info!("expired {n} messages");
+                }
+            }
+        });
+    }
 
     let auth = match args.ui_auth.as_deref() {
         Some(spec) => Some(
@@ -134,4 +154,53 @@ async fn main() -> std::io::Result<()> {
             info!("shutting down");
         })
         .await
+}
+
+/// `90s`, `30m`, `12h`, `7d`, `2w`, or plain seconds.
+fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num.parse().map_err(|_| format!("invalid duration: {s}"))?;
+    let secs = match unit.trim() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => {
+            return Err(format!(
+                "invalid duration unit in {s} (use s, m, h, d or w)"
+            ));
+        }
+    };
+    if n == 0 {
+        return Err("duration must be greater than zero".into());
+    }
+    Ok(std::time::Duration::from_secs(n * secs))
+}
+
+fn humantime(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    for (unit, n) in [("w", 604_800), ("d", 86_400), ("h", 3600), ("m", 60)] {
+        if s.is_multiple_of(n) {
+            return format!("{}{unit}", s / n);
+        }
+    }
+    format!("{s}s")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("7d").unwrap().as_secs(), 604_800);
+        assert_eq!(parse_duration("90").unwrap().as_secs(), 90);
+        assert_eq!(parse_duration("30m").unwrap().as_secs(), 1800);
+        assert!(parse_duration("0h").is_err());
+        assert!(parse_duration("5y").is_err());
+        assert_eq!(humantime(parse_duration("48h").unwrap()), "2d");
+    }
 }
