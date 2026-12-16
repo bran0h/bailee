@@ -22,7 +22,7 @@ use tower_http::compression::CompressionLayer;
 
 use crate::{
     extract, mail, metrics,
-    store::{Event, Filter, Store, Summary},
+    store::{Filter, Store, Summary},
 };
 
 #[derive(Embed)]
@@ -132,21 +132,26 @@ async fn detail(
 }
 
 async fn detail_json(summary: Summary, raw: bytes::Bytes) -> ApiResult<Json<serde_json::Value>> {
-    let body = tokio::task::spawn_blocking(move || mail::body(&raw))
+    tokio::task::spawn_blocking(move || message_value(summary, &raw))
         .await
+        .map(Json)
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "parse failed" })),
             )
-        })?;
+        })
+}
+
+/// A message's summary merged with its parsed headers, text and attachments.
+pub(crate) fn message_value(summary: Summary, raw: &[u8]) -> serde_json::Value {
     let mut v = serde_json::to_value(summary).unwrap_or_default();
     if let (Some(obj), Ok(serde_json::Value::Object(b))) =
-        (v.as_object_mut(), serde_json::to_value(body))
+        (v.as_object_mut(), serde_json::to_value(mail::body(raw)))
     {
         obj.extend(b);
     }
-    Ok(Json(v))
+    v
 }
 
 /// Parse "5s", "500ms", "2m" or a plain number of seconds.
@@ -185,29 +190,17 @@ async fn latest(
         ))?,
         None => Duration::ZERO,
     };
-    // Subscribe before the first lookup so nothing slips through in between.
-    let mut rx = s.store.subscribe();
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        if let Some((summary, raw)) = s.store.latest(&f) {
-            return detail_json(summary, raw).await;
-        }
-        loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Ok(Event::Created { .. })) | Ok(Err(RecvError::Lagged(_))) => break,
-                Ok(Ok(_)) => continue,
-                Ok(Err(RecvError::Closed)) | Err(_) => {
-                    return Err((
-                        StatusCode::NOT_FOUND,
-                        Json(json!({ "error": "no matching message" })),
-                    ));
-                }
-            }
-        }
+    match s.store.wait_latest(&f, wait).await {
+        Some((summary, raw)) => detail_json(summary, raw).await,
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no matching message" })),
+        )),
     }
 }
 
-fn bodies(raw: &[u8]) -> Option<(Option<String>, Option<String>)> {
+/// Plain HTML and text bodies of a raw message.
+pub(crate) fn bodies(raw: &[u8]) -> Option<(Option<String>, Option<String>)> {
     let msg = mail::parse(raw)?;
     Some((
         msg.body_html(0).map(|h| h.into_owned()),

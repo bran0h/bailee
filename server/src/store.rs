@@ -472,6 +472,30 @@ impl Store {
             .map(|e| (e.summary.clone(), e.raw.clone()))
     }
 
+    /// Newest message matching `filter`, waiting up to `wait` for one to arrive.
+    pub async fn wait_latest(
+        &self,
+        filter: &Filter,
+        wait: std::time::Duration,
+    ) -> Option<(Summary, Bytes)> {
+        // Subscribe before the first lookup so nothing slips through in between.
+        let mut rx = self.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some(hit) = self.latest(filter) {
+                return Some(hit);
+            }
+            loop {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Ok(Event::Created { .. }))
+                    | Ok(Err(broadcast::error::RecvError::Lagged(_))) => break,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
+                }
+            }
+        }
+    }
+
     /// Messages in storage order (oldest first) with raw data, for the MailHog API.
     pub fn slice_with_raw(
         &self,
