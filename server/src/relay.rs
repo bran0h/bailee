@@ -227,10 +227,10 @@ fn transport(c: &RelayConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>, Rele
             .port(port)
             .tls(tls)
     };
-    if let (Some(u), Some(p)) = (&c.username, &c.password) {
-        if !u.is_empty() {
-            b = b.credentials(Credentials::new(u.clone(), p.clone()));
-        }
+    if let (Some(u), Some(p)) = (&c.username, &c.password)
+        && !u.is_empty()
+    {
+        b = b.credentials(Credentials::new(u.clone(), p.clone()));
     }
     Ok(b.timeout(Some(Duration::from_secs(30))).build())
 }

@@ -477,10 +477,12 @@ fn part_response(part: &mail_parser::MessagePart, download: bool) -> Response {
 
     let mut res = Response::new(Body::from(part.contents().to_vec()));
     let h = res.headers_mut();
-    // Never let attachments render as active content on our origin.
-    let safe_ct = if ct.starts_with("image/") && ct != "image/svg+xml" {
-        ct.as_str()
-    } else if download {
+    // Inline parts are only shown with their own type when they are raster
+    // images; anything else could render as active content on our origin.
+    // Downloads keep their type: Content-Disposition: attachment plus the
+    // sandbox CSP below stop them from rendering in place.
+    let raster = ct.starts_with("image/") && ct != "image/svg+xml";
+    let safe_ct = if raster || download {
         ct.as_str()
     } else {
         "application/octet-stream"

@@ -148,31 +148,30 @@ impl Filter {
 impl Compiled {
     fn matches(&self, e: &Entry) -> bool {
         let s = &e.summary;
-        if let Some(after) = &self.after {
-            if s.id.as_str() <= after.as_str() {
-                return false;
-            }
+        if let Some(after) = &self.after
+            && s.id.as_str() <= after.as_str()
+        {
+            return false;
         }
-        if let Some(since) = self.since {
-            if s.received_at < since {
-                return false;
-            }
+        if let Some(since) = self.since
+            && s.received_at < since
+        {
+            return false;
         }
-        if let Some(p) = &self.project {
-            if s.project.as_ref() != Some(p) {
-                return false;
-            }
+        if let Some(p) = &self.project
+            && s.project.as_ref() != Some(p)
+        {
+            return false;
         }
-        if let Some(subj) = &self.subject {
-            if !s
+        if let Some(subj) = &self.subject
+            && !s
                 .subject
                 .as_deref()
                 .unwrap_or_default()
                 .to_lowercase()
                 .contains(subj.as_str())
-            {
-                return false;
-            }
+        {
+            return false;
         }
         if let Some(to) = &self.to {
             let exact = to.contains('@');
@@ -212,10 +211,10 @@ impl Compiled {
                 return false;
             }
         }
-        if let Some(c) = &self.contains {
-            if !contains_ci(&e.raw, c) {
-                return false;
-            }
+        if let Some(c) = &self.contains
+            && !contains_ci(&e.raw, c)
+        {
+            return false;
         }
         self.terms.iter().all(|t| e.search.contains(t.as_str()))
     }

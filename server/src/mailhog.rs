@@ -180,15 +180,15 @@ fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
 fn content(raw: &[u8], depth: usize) -> MhContent {
     let (head, body) = split_head_body(raw);
     let headers = parse_headers(head);
-    let mime = match (depth < 8).then(|| boundary(&headers)).flatten() {
-        Some(b) => Some(MhMime {
+    let mime = (depth < 8)
+        .then(|| boundary(&headers))
+        .flatten()
+        .map(|b| MhMime {
             parts: split_parts(body, &b)
                 .into_iter()
                 .map(|p| content(p, depth + 1))
                 .collect(),
-        }),
-        None => None,
-    };
+        });
     MhContent {
         headers,
         body: String::from_utf8_lossy(body).into_owned(),
